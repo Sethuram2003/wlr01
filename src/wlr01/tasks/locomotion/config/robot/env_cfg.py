@@ -3,84 +3,386 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-from dataclasses import MISSING
+"""WLR-01 balance-and-drive task (manager-based, flat ground).
 
-from isaaclab.assets import ArticulationCfg
+The policy keeps the two-wheeled legged robot upright at its nominal height and tracks a velocity command:
+
+* forward / backward: ``lin_vel_x`` in the base frame [m/s]
+* left / right: ``ang_vel_z`` (yaw rate) [rad/s]. A two-wheeled robot cannot move sideways, so "left/right"
+  means turning on the spot or while driving. ``lin_vel_y`` is fixed to 0 and the xy tracking term
+  therefore also punishes sideways sliding.
+* stand: a share of the environments gets a zero command and must balance in place.
+
+Policy inputs are only what the real robot has: the phone IMU (angular velocity, gravity direction), the four
+servo positions and speeds, the two wheel-encoder speeds, the command and the last action. The critic also sees
+the true base linear velocity and height (privileged, simulation only).
+
+Actions at 100 Hz (physics 500 Hz, decimation 5), in the firmware joint order:
+``[left hip, left knee, right hip, right knee]`` position offsets from the nominal stance (scale 0.25 rad), then
+``[left wheel, right wheel]`` velocity targets (scale 15 rad/s).
+"""
+
+import math
+
+from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg, NewtonCollisionPipelineCfg, NewtonShapeCfg
+from isaaclab_ov.physics import OvPhysxCfg
+from isaaclab_physx.physics import PhysxCfg
+
+import isaaclab.sim as sim_utils
+from isaaclab.assets import ArticulationCfg, AssetBaseCfg
 from isaaclab.envs import ManagerBasedRLEnvCfg
-from isaaclab.managers import ActionTermCfg
 from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import RewardTermCfg as RewTerm
+from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
+from isaaclab.physics import PhysxAutoCfg
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg
+from isaaclab.terrains import TerrainImporterCfg
 from isaaclab.utils import configclass
+from isaaclab.utils.noise import UniformNoiseCfg as Unoise
+
+from isaaclab_tasks.utils import PresetCfg
+
+from wlr01.assets.wlr01 import LEG_JOINTS, NOMINAL_BASE_HEIGHT, WHEEL_JOINTS, WHEEL_RADIUS, WLR01_CFG
 
 from ... import mdp
+
+##
+# Joint / body selections (firmware order kept with preserve_order=True)
+##
+
+LEGS = SceneEntityCfg("robot", joint_names=LEG_JOINTS, preserve_order=True)
+WHEELS = SceneEntityCfg("robot", joint_names=WHEEL_JOINTS, preserve_order=True)
+ALL_JOINTS = SceneEntityCfg("robot", joint_names=LEG_JOINTS + WHEEL_JOINTS, preserve_order=True)
+BASE = SceneEntityCfg("robot", body_names="base_link")
+WHEEL_BODIES = SceneEntityCfg("robot", body_names=["left_wheel_link", "right_wheel_link"], preserve_order=True)
+
+
+##
+# Physics backend presets (select with ``physics=<name>`` on the command line; default = Newton MJWarp)
+##
+
+
+@configclass
+class Wlr01PhysicsCfg(PresetCfg):
+    """Physics presets sized for one small robot per world on a flat plane."""
+
+    isaacsim_physx = PhysxCfg()
+    ovphysx = OvPhysxCfg()
+    physx = PhysxAutoCfg(isaacsim_physx=isaacsim_physx, ovphysx=ovphysx)
+    newton_mjwarp = NewtonCfg(
+        solver_cfg=MJWarpSolverCfg(
+            njmax=120,  # 6 joints with limits + 2 wheel contacts (+ body contacts when it falls)
+            nconmax=40,
+            cone="pyramidal",
+            impratio=1.0,
+            integrator="implicitfast",
+            use_mujoco_contacts=False,
+        ),
+        collision_cfg=NewtonCollisionPipelineCfg(),
+        num_substeps=1,  # sim.dt is already 2 ms
+        debug_mode=False,
+        default_shape_cfg=NewtonShapeCfg(margin=0.0, ke=40000.0, kd=300.0),  # stiff enough for 1.56 kg
+    )
+    default = newton_mjwarp
+
+
+##
+# Scene
+##
 
 
 @configclass
 class LocomotionSceneCfg(InteractiveSceneCfg):
-    """Define robot assets, ground, lighting, and other scene objects."""
+    """Flat ground, one WLR-01 per environment, a dome light."""
 
-    robot: ArticulationCfg = MISSING
+    terrain = TerrainImporterCfg(
+        prim_path="/World/ground",
+        terrain_type="plane",
+        collision_group=-1,
+        physics_material=sim_utils.PhysxRigidBodyMaterialCfg(
+            friction_combine_mode="multiply",
+            restitution_combine_mode="multiply",
+            static_friction=1.0,
+            dynamic_friction=1.0,
+        ),
+        debug_vis=False,
+    )
+    robot: ArticulationCfg = WLR01_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+    sky_light = AssetBaseCfg(
+        prim_path="/World/skyLight",
+        spawn=sim_utils.DomeLightCfg(intensity=750.0, color=(0.9, 0.9, 0.9)),
+    )
+
+
+##
+# MDP
+##
+
+
+@configclass
+class CommandsCfg:
+    """Velocity command: forward/backward speed and yaw rate."""
+
+    base_velocity = mdp.UniformVelocityCommandCfg(
+        asset_name="robot",
+        resampling_time_range=(5.0, 10.0),
+        rel_standing_envs=0.15,  # 15 % of the robots learn to stand still
+        rel_heading_envs=0.0,
+        heading_command=False,
+        debug_vis=True,
+        marker_pos_offset=(0.0, 0.0, 0.35),
+        ranges=mdp.UniformVelocityCommandCfg.Ranges(
+            lin_vel_x=(-0.8, 0.8),  # m/s; wheel no-load limit is 30 rad/s * 0.042 m = 1.26 m/s
+            lin_vel_y=(0.0, 0.0),  # cannot move sideways
+            ang_vel_z=(-2.0, 2.0),  # rad/s
+            heading=(-math.pi, math.pi),  # unused (heading_command=False)
+        ),
+    )
 
 
 @configclass
 class ActionsCfg:
-    """Define action terms for your robot."""
+    """Leg position targets around the nominal stance + wheel velocity targets."""
 
-    action: ActionTermCfg = MISSING
+    leg_pos = mdp.JointPositionActionCfg(
+        asset_name="robot", joint_names=LEG_JOINTS, scale=0.25, use_default_offset=True, preserve_order=True
+    )
+    wheel_vel = mdp.JointVelocityActionCfg(
+        asset_name="robot", joint_names=WHEEL_JOINTS, scale=15.0, use_default_offset=True, preserve_order=True
+    )
 
 
 @configclass
 class ObservationsCfg:
-    """Define observation groups and terms."""
+    """Actor sees only real-robot signals; the critic adds privileged state."""
 
     @configclass
     class PolicyCfg(ObsGroup):
-        """Policy observation terms."""
+        """What the iPhone policy will get on the real robot (order = array order)."""
 
-        observation = ObsTerm(func=mdp.observation)
+        base_ang_vel = ObsTerm(  # phone gyro, rotated into base_link
+            func=mdp.base_ang_vel, noise=Unoise(n_min=-0.15, n_max=0.15), delay_max_lag=1
+        )
+        projected_gravity = ObsTerm(  # phone Core Motion gravity vector, rotated into base_link
+            func=mdp.projected_gravity, noise=Unoise(n_min=-0.05, n_max=0.05), delay_max_lag=1
+        )
+        velocity_commands = ObsTerm(func=mdp.generated_commands, params={"command_name": "base_velocity"})
+        leg_pos = ObsTerm(  # ST3215 position (4096 counts/turn) minus the nominal stance
+            func=mdp.joint_pos_rel, params={"asset_cfg": LEGS}, noise=Unoise(n_min=-0.01, n_max=0.01)
+        )
+        leg_vel = ObsTerm(func=mdp.joint_vel_rel, params={"asset_cfg": LEGS}, noise=Unoise(n_min=-0.3, n_max=0.3))
+        wheel_vel = ObsTerm(  # MT6701 encoder speed
+            func=mdp.joint_vel_rel, params={"asset_cfg": WHEELS}, noise=Unoise(n_min=-0.5, n_max=0.5)
+        )
+        actions = ObsTerm(func=mdp.last_action)
+
+        def __post_init__(self):
+            self.enable_corruption = True
+            self.concatenate_terms = True
+
+    @configclass
+    class CriticCfg(ObsGroup):
+        """Noise-free policy inputs + true base velocity and height."""
+
+        base_lin_vel = ObsTerm(func=mdp.base_lin_vel)
+        base_ang_vel = ObsTerm(func=mdp.base_ang_vel)
+        projected_gravity = ObsTerm(func=mdp.projected_gravity)
+        base_height = ObsTerm(func=mdp.base_pos_z)
+        velocity_commands = ObsTerm(func=mdp.generated_commands, params={"command_name": "base_velocity"})
+        leg_pos = ObsTerm(func=mdp.joint_pos_rel, params={"asset_cfg": LEGS})
+        leg_vel = ObsTerm(func=mdp.joint_vel_rel, params={"asset_cfg": LEGS})
+        wheel_vel = ObsTerm(func=mdp.joint_vel_rel, params={"asset_cfg": WHEELS})
+        actions = ObsTerm(func=mdp.last_action)
+
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = True
 
     policy: PolicyCfg = PolicyCfg()
+    critic: CriticCfg = CriticCfg()
 
 
 @configclass
 class EventCfg:
-    """Define reset and other event terms."""
+    """Domain randomization (startup), randomized resets, and pushes."""
 
-    reset = EventTerm(func=mdp.reset, mode="reset")
+    # -- startup: one draw per robot for the whole run
+    physics_material = EventTerm(
+        func=mdp.randomize_rigid_body_material,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names=".*"),
+            "static_friction_range": (0.5, 1.2),  # TPU tyre on tile, wood, carpet
+            "dynamic_friction_range": (0.4, 1.0),
+            "restitution_range": (0.0, 0.1),
+            "num_buckets": 64,
+        },
+    )
+    base_mass = EventTerm(
+        func=mdp.randomize_rigid_body_mass,
+        mode="startup",
+        params={
+            "asset_cfg": BASE,
+            "mass_distribution_params": (0.9, 1.15),  # 0.80 kg body: printed-part density, wiring, glue
+            "operation": "scale",
+            "distribution": "uniform",
+            "recompute_inertia": True,
+        },
+    )
+    base_com = EventTerm(
+        func=mdp.randomize_rigid_body_com,
+        mode="startup",
+        params={
+            "asset_cfg": BASE,
+            "com_range": {"x": (-0.01, 0.01), "y": (-0.005, 0.005), "z": (-0.01, 0.01)},
+        },
+    )
+    leg_gains = EventTerm(
+        func=mdp.randomize_actuator_gains,
+        mode="startup",
+        params={
+            "asset_cfg": LEGS,
+            "stiffness_distribution_params": (0.8, 1.2),
+            "damping_distribution_params": (0.7, 1.3),
+            "operation": "scale",
+            "distribution": "uniform",
+        },
+    )
+    wheel_gains = EventTerm(
+        func=mdp.randomize_actuator_gains,
+        mode="startup",
+        params={
+            "asset_cfg": WHEELS,
+            "damping_distribution_params": (0.7, 1.3),
+            "operation": "scale",
+            "distribution": "uniform",
+        },
+    )
+
+    # -- reset: start from varied, slightly tilted, moving states so the policy learns to catch itself
+    reset_base = EventTerm(
+        func=mdp.reset_root_state_uniform,
+        mode="reset",
+        params={
+            "pose_range": {
+                "x": (-0.5, 0.5),
+                "y": (-0.5, 0.5),
+                "z": (0.0, 0.01),
+                "roll": (-0.05, 0.05),
+                "pitch": (-0.2, 0.2),
+                "yaw": (-math.pi, math.pi),
+            },
+            "velocity_range": {
+                "x": (-0.3, 0.3),
+                "y": (0.0, 0.0),
+                "z": (0.0, 0.0),
+                "roll": (-0.2, 0.2),
+                "pitch": (-0.5, 0.5),
+                "yaw": (-0.5, 0.5),
+            },
+        },
+    )
+    reset_joints = EventTerm(
+        func=mdp.reset_joints_by_offset,
+        mode="reset",
+        params={"asset_cfg": ALL_JOINTS, "position_range": (-0.1, 0.1), "velocity_range": (0.0, 0.0)},
+    )
+
+    # -- interval: shoves (someone bumping the robot)
+    push_robot = EventTerm(
+        func=mdp.push_by_setting_velocity,
+        mode="interval",
+        interval_range_s=(6.0, 10.0),
+        params={"velocity_range": {"x": (-0.4, 0.4), "y": (-0.2, 0.2), "yaw": (-0.6, 0.6)}},
+    )
 
 
 @configclass
 class RewardsCfg:
-    """Define task reward terms and weights."""
+    """Track the command, stay upright at the nominal height, move smoothly."""
 
-    reward = RewTerm(func=mdp.reward, weight=1.0)
+    # -- task
+    track_lin_vel_xy_exp = RewTerm(
+        func=mdp.track_lin_vel_xy_exp, weight=2.0, params={"command_name": "base_velocity", "std": 0.25}
+    )
+    track_ang_vel_z_exp = RewTerm(
+        func=mdp.track_ang_vel_z_exp, weight=1.0, params={"command_name": "base_velocity", "std": 0.5}
+    )
+    terminated = RewTerm(func=mdp.terminated_penalty, weight=-10.0)  # one-off cost for falling
+
+    # -- balance and posture
+    flat_orientation_l2 = RewTerm(func=mdp.flat_orientation_l2, weight=-2.0)
+    base_height_l2 = RewTerm(func=mdp.base_height_l2, weight=-150.0, params={"target_height": NOMINAL_BASE_HEIGHT})
+    lin_vel_z_l2 = RewTerm(func=mdp.lin_vel_z_l2, weight=-0.5)
+    ang_vel_xy_l2 = RewTerm(func=mdp.ang_vel_xy_l2, weight=-0.05)
+    leg_deviation_l1 = RewTerm(func=mdp.joint_deviation_l1, weight=-0.2, params={"asset_cfg": LEGS})
+    leg_symmetry_l2 = RewTerm(
+        func=mdp.leg_symmetry_l2,
+        weight=-2.0,
+        params={
+            "left_cfg": SceneEntityCfg("robot", joint_names=LEG_JOINTS[0:2], preserve_order=True),
+            "right_cfg": SceneEntityCfg("robot", joint_names=LEG_JOINTS[2:4], preserve_order=True),
+        },
+    )
+    wheel_lift = RewTerm(
+        func=mdp.wheel_lift, weight=-20.0, params={"wheel_radius": WHEEL_RADIUS, "asset_cfg": WHEEL_BODIES}
+    )
+    stand_still = RewTerm(
+        func=mdp.stand_still_l2, weight=-0.01, params={"command_name": "base_velocity", "asset_cfg": ALL_JOINTS}
+    )
+
+    # -- smoothness and hardware limits
+    joint_torques_l2 = RewTerm(func=mdp.joint_torques_l2, weight=-1.0e-3, params={"asset_cfg": LEGS})
+    joint_acc_l2 = RewTerm(func=mdp.joint_acc_l2, weight=-5.0e-7, params={"asset_cfg": LEGS})
+    action_rate_l2 = RewTerm(func=mdp.action_rate_l2, weight=-0.02)
+    leg_pos_limits = RewTerm(func=mdp.joint_pos_limits, weight=-5.0, params={"asset_cfg": LEGS})
 
 
 @configclass
 class TerminationsCfg:
-    """Define termination and timeout terms."""
+    """Episode ends on timeout, on tipping over, or when the body sinks to the floor."""
 
-    termination = DoneTerm(func=mdp.termination)
     time_out = DoneTerm(func=mdp.time_out, time_out=True)
+    bad_orientation = DoneTerm(func=mdp.bad_orientation, params={"limit_angle": 0.9})  # ~52 deg tilt
+    base_too_low = DoneTerm(func=mdp.root_height_below_minimum, params={"minimum_height": 0.07})
+
+
+##
+# Environment
+##
 
 
 @configclass
 class LocomotionEnvCfg(ManagerBasedRLEnvCfg):
-    """Configure the manager-based task."""
+    """WLR-01: balance, drive forward/backward, turn left/right."""
 
-    sim: SimulationCfg = SimulationCfg()
-    scene: LocomotionSceneCfg = LocomotionSceneCfg(num_envs=1, env_spacing=4.0)
-    actions: ActionsCfg = ActionsCfg()
+    sim: SimulationCfg = SimulationCfg(physics=Wlr01PhysicsCfg())
+    scene: LocomotionSceneCfg = LocomotionSceneCfg(num_envs=4096, env_spacing=1.0)
     observations: ObservationsCfg = ObservationsCfg()
-    events: EventCfg = EventCfg()
+    actions: ActionsCfg = ActionsCfg()
+    commands: CommandsCfg = CommandsCfg()
     rewards: RewardsCfg = RewardsCfg()
     terminations: TerminationsCfg = TerminationsCfg()
+    events: EventCfg = EventCfg()
 
     def __post_init__(self) -> None:
-        """Set simulation timing, physics, and task parameters."""
-        raise NotImplementedError("Configure simulation, scene, and manager terms.")
+        """Simulation timing and viewer."""
+        # 500 Hz physics, 100 Hz policy (the phone's control loop rate)
+        self.decimation = 5
+        self.episode_length_s = 20.0
+        self.sim.dt = 0.002
+        self.sim.render_interval = self.decimation
+        self.sim.physics_material = self.scene.terrain.physics_material
+        # close-up default camera for --viz (the robot is ~0.3 m tall)
+        self.sim.visualizer_cfgs.eye = (1.5, 1.5, 0.8)
+        self.sim.visualizer_cfgs.lookat = (0.0, 0.0, 0.15)
+
+    def play_mode(self) -> None:
+        """Playback: no shoves, cleaner commands."""
+        super().play_mode()
+        self.events.push_robot = None
+        self.commands.base_velocity.resampling_time_range = (4.0, 4.0)

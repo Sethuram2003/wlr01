@@ -1,20 +1,116 @@
-# wlr01
+# wlr01: WLR-01 balance-and-drive task for Isaac Lab
 
-An installable downstream Isaac Lab task package with a standard uv `src` layout.
+Isaac Lab task package for **WLR-01 v5.1**. It's a 1.56 kg two-wheeled legged robot:
+- ST3215 hip and knee servos;
+- GM5208 wheels on SimpleFOC;
+- an iPhone 15 Pro as the head and computer.
 
-The registered tasks are:
-- `Wlr01-Locomotion-Robot`
+One PPO policy learns to:
+- **stand and balance by itself**, recovering from tilted, moving starts and from shoves;
+- **drive forward and backward** at a commanded speed (±0.8 m/s);
+- **turn left and right** at a commanded yaw rate (±2 rad/s). A two-wheeled robot can't move sideways, so "left/right" means turning.
 
-## Implement the Task
+Registered task: `Wlr01-Locomotion-Robot` (manager-based, RSL-RL PPO, flat ground).
 
-This project contains task scaffolding. Before running or training, replace `MISSING` configuration values and
-implement functions that raise `NotImplementedError`. Define the scene and robot assets, physics and timing,
-action and observation spaces, rewards, termination conditions, and reset behavior. Manager-based task terms live
-in the family's `mdp` package. Define assets in the scene configuration; direct environments inherit scene creation
-from the framework. If AMP is selected, implement reference-motion collection as well. Direct AMP tasks must also
-update observation history and supply `self.extras["amp_obs"]` on every step.
+## Quick start (on beast24)
 
-Registrations and agent configurations are provided so you can build on the same structure as the runnable example.
+```bash
+cd ~/wlr01/wlr01
+uv sync --extra importers               # the URDF importer is needed to spawn the robot from the URDF
+uv run pytest -m kitless                # URDF / constants check (no simulator)
+
+# 1. look at it: 16 robots, zero action. They hold the stance and tip over. The URDF, masses and contacts are fine if
+#    they stand on both wheels, at about 0.16 m, before falling. (--viz newton_gl opens a window; use --viz viser
+#    for a browser view over SSH, or --viz kit with --extra isaacsim)
+uv run --extra importers isaaclab zero_agent --task Wlr01-Locomotion-Robot --num_envs 16 --viz newton_gl
+
+# 2. train (Newton MJWarp, 4096 envs; headless unless you add --viz)
+uv run --extra importers isaaclab train --rl_library rsl_rl --task Wlr01-Locomotion-Robot
+
+# 3. watch the result
+uv run --extra importers isaaclab play --rl_library rsl_rl --task Wlr01-Locomotion-Robot --checkpoint latest --viz newton_gl
+
+# same task on Isaac Sim PhysX instead of Newton (cross-check before going to hardware)
+uv run --extra isaacsim isaaclab train --rl_library rsl_rl --task Wlr01-Locomotion-Robot physics=isaacsim_physx
+```
+
+Logs go to `logs/rsl_rl/wlr01_balance_drive/`. Watch them with `uv run tensorboard --logdir logs/rsl_rl`.
+
+**Expected progress:**
+- `Episode_Termination/bad_orientation` falls toward 0 in the first ~100–300 iterations (it has learned to balance).
+- `Episode_Reward/track_lin_vel_xy_exp` approaches its weight (2.0) by about 1500 iterations.
+- `track_ang_vel_z_exp` approaches 1.0.
+- Mean episode length approaches 2000 steps (20 s).
+
+**Using your own converted USD instead of the URDF:**
+```bash
+export WLR01_USD=~/custom_robot_ws/src/wlr01_description/urdf/wlr01_isaac/wlr01_isaac.usda
+```
+Then run the same commands; `--extra importers` is not needed. The body and joint names must be the URDF ones.
+
+## What the task does
+
+| Part | Setting |
+|---|---|
+| Robot | `src/wlr01/assets/data/robots/wlr01/urdf/wlr01_isaac.urdf` (copy of `wlr01_description`, 7 bodies after fixed-joint merge, collisions = boxes + wheel cylinders r 0.042) |
+| Start pose | base_link at 0.157 m (+5 mm), hips 0.8278 rad, knees 1.6556 rad (wheel under the hip) |
+| Rates | physics 500 Hz (dt 2 ms), policy 100 Hz (decimation 5), episodes 20 s |
+| Physics | Newton MJWarp by default; `physics=isaacsim_physx` / `ovphysx` presets |
+| Actions (6) | `[L hip, L knee, R hip, R knee]` position offsets from the stance × 0.25 rad, then `[L wheel, R wheel]` velocity targets × 15 rad/s |
+| Policy obs (25) | gyro (3), gravity direction (3), command (3), leg positions − stance (4), leg speeds (4), wheel speeds (2), last action (6). Noise on every sensor; IMU delay 0–1 step |
+| Critic obs | the same without noise + true base linear velocity + base height (asymmetric actor-critic) |
+| Commands | vx ∈ [−0.8, 0.8] m/s, wz ∈ [−2, 2] rad/s, vy = 0; 15 % of robots get "stand still"; resampled every 5–10 s |
+| Rewards | track vx/vy (exp, σ 0.25), track yaw rate (exp, σ 0.5), fall −10, flat body, height 0.157 m, low vertical/roll/pitch rates, legs near stance and left = right, wheels stay on the ground, quiet when commanded to stand, low torque/acceleration/action rate, joint limits |
+| Terminations | timeout, tilt > 52°, base below 0.07 m |
+| Randomization | friction 0.5–1.2, body mass ×0.9–1.15, body CoM ±10 mm, servo gains ×0.8–1.2, wheel damping ×0.7–1.3, actuator delay 2–8 ms, start tilt ±0.2 rad pitch, start velocities, joint offsets ±0.1 rad, shoves every 6–10 s |
+
+Files:
+- `src/wlr01/assets/wlr01.py`: articulation and actuator models, robot constants.
+- `src/wlr01/tasks/locomotion/config/robot/env_cfg.py`: scene, MDP and timing.
+- `src/wlr01/tasks/locomotion/mdp/rewards.py`: three custom rewards (`leg_symmetry_l2`, `stand_still_l2`, `wheel_lift`).
+- `.../agents/rsl_rl_ppo_cfg.py`: PPO ([256, 128, 64] ELU, obs normalization, init std 0.5, 3000 iterations).
+
+## Actuator models: estimates to replace before sim-to-real [I]
+
+| Joints | Model | Value used | How to measure |
+|---|---|---|---|
+| hips, knees (ST3215) | `DelayedPDActuatorCfg` | Kp 12 Nm/rad, Kd 0.4, armature 0.01 kg m², friction 0.03 Nm, effort 2.94 Nm, delay 1–4 physics steps | Log a 0.3 rad position step of one servo at your bus rate (500 Hz) with a known load; fit Kp/Kd/armature/delay |
+| wheels (GM5208 + SimpleFOC) | `DCMotorCfg` (velocity PD) | Kd 0.03 Nm s/rad, 0.15 Nm saturation, 30 rad/s no-load | SimpleFOC `find_kv_rating` and phase resistance → torque constant and stall torque; wheel velocity step response → Kd |
+
+After you measure:
+1. Update the constants in `src/wlr01/assets/wlr01.py`.
+2. Update `WHEEL_EFFORT/WHEEL_VEL` in `cad/build/make_urdf_v5.py` and regenerate the URDF.
+3. Copy the new URDF here.
+4. Retrain.
+
+## Deploying to the real robot (outline)
+
+- `play` exports the trained policy next to the checkpoint (`exported/policy.onnx` and `policy.pt`). It runs on the iPhone through Core ML / ONNX Runtime at 100 Hz.
+- **Inputs:**
+  - Phone gyro and gravity, rotated from the Core Motion device frame into base_link:
+    - device x → +Z (robot up);
+    - device y → −Y (robot right);
+    - device z → +X (robot forward).
+  - Servo positions minus the stance.
+  - Servo and wheel speeds.
+  - The command.
+  - The previous action.
+- **Outputs:**
+  - Servo position targets = stance + 0.25 × action[0:4]. Convert to counts with `hardware_mapping.yaml` (651.9 counts/rad around 2048).
+  - Wheel velocity targets = 15 × action[4:6] rad/s, sent to SimpleFOC.
+- Use the same joint order everywhere: L hip, L knee, R hip, R knee, L wheel, R wheel.
+
+## Tuning notes
+
+- **It doesn't learn to balance:**
+  - Check the zero-agent run first: both tyres should touch the ground and the base should sit at about 0.16 m.
+  - Then try `physics=isaacsim_physx`.
+  - If the wheels slip, raise the friction range.
+- **It balances but won't drive:**
+  - Narrow `lin_vel_x` to ±0.5 for the first run, or lower `base_height_l2` to −50.
+  - Then continue from that run with `--checkpoint latest` and the full range.
+- **It jitters when standing:** raise `action_rate_l2` (−0.05) and `stand_still` (−0.05).
+- **Sim-to-real gap on the wheels:** the 0.15 Nm limit is the critical number. Measure it before trusting a policy on hardware.
 
 ## Installation
 

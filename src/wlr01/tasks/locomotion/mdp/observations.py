@@ -3,16 +3,4 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-from __future__ import annotations
-
-from typing import TYPE_CHECKING
-
-import torch
-
-if TYPE_CHECKING:
-    from isaaclab.envs import ManagerBasedRLEnv
-
-
-def observation(env: ManagerBasedRLEnv) -> torch.Tensor:
-    """Implement the task's observation term."""
-    raise NotImplementedError("Implement the observation term.")
+"""WLR-01 task: no custom observations terms. The task uses the built-in ones from isaaclab.envs.mdp."""

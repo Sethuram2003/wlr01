@@ -3,6 +3,8 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
+"""RSL-RL PPO settings for the WLR-01 balance-and-drive task."""
+
 from isaaclab.utils import configclass
 
 from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
@@ -10,21 +12,24 @@ from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlOnPolicyRunnerCfg, RslRlPp
 
 @configclass
 class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
-    num_steps_per_env = 16
-    max_iterations = 150
-    save_interval = 50
-    experiment_name = "cartpole_direct"
-    obs_groups = {"actor": ["policy"], "critic": ["policy"]}
+    # 4096 envs x 24 steps = 98k samples per iteration (0.24 s of robot time per env)
+    num_steps_per_env = 24
+    max_iterations = 3000  # balancing appears in ~100-300 iterations, clean tracking by ~1500-3000
+    save_interval = 100
+    experiment_name = "wlr01_balance_drive"
+    # actor: real-robot signals only; critic: + true base velocity and height (asymmetric actor-critic)
+    obs_groups = {"actor": ["policy"], "critic": ["critic"]}
     actor = RslRlMLPModelCfg(
-        hidden_dims=[32, 32],
+        hidden_dims=[256, 128, 64],
         activation="elu",
-        obs_normalization=False,
-        distribution_cfg=RslRlMLPModelCfg.GaussianDistributionCfg(init_std=1.0),
+        obs_normalization=True,
+        # small start noise: the wheel action is scaled by 15 rad/s, so std 1.0 would spin the wheels wildly
+        distribution_cfg=RslRlMLPModelCfg.GaussianDistributionCfg(init_std=0.5),
     )
     critic = RslRlMLPModelCfg(
-        hidden_dims=[32, 32],
+        hidden_dims=[256, 128, 64],
         activation="elu",
-        obs_normalization=False,
+        obs_normalization=True,
     )
     algorithm = RslRlPpoAlgorithmCfg(
         value_loss_coef=1.0,

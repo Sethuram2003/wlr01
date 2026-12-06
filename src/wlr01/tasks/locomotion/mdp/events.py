@@ -3,16 +3,4 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-from __future__ import annotations
-
-from typing import TYPE_CHECKING
-
-import torch
-
-if TYPE_CHECKING:
-    from isaaclab.envs import ManagerBasedRLEnv
-
-
-def reset(env: ManagerBasedRLEnv, env_ids: torch.Tensor | None) -> None:
-    """Implement the task's reset term."""
-    raise NotImplementedError("Implement the reset term.")
+"""WLR-01 task: no custom events terms. The task uses the built-in ones from isaaclab.envs.mdp."""

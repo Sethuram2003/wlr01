@@ -5,7 +5,6 @@
 
 from isaaclab.envs.mdp import *  # noqa: F401, F403
 
-from .events import reset as reset
-from .observations import observation as observation
-from .rewards import reward as reward
-from .terminations import termination as termination
+from .rewards import leg_symmetry_l2 as leg_symmetry_l2
+from .rewards import stand_still_l2 as stand_still_l2
+from .rewards import wheel_lift as wheel_lift
