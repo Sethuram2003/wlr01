@@ -14,20 +14,21 @@ from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlOnPolicyRunnerCfg, RslRlPp
 class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     # 4096 envs x 24 steps = 98k samples per iteration (0.24 s of robot time per env)
     num_steps_per_env = 24
-    max_iterations = 3000  # balancing appears in ~100-300 iterations, clean tracking by ~1500-3000
-    save_interval = 100
+    max_iterations = 5000  # heavy domain randomization: balancing by ~300, robust tracking by ~3000-5000
+    save_interval = 200
     experiment_name = "wlr01_balance_drive"
     # actor: real-robot signals only; critic: + true base velocity and height (asymmetric actor-critic)
     obs_groups = {"actor": ["policy"], "critic": ["critic"]}
+    # actor input = 10-step history of 25 signals = 250 values
     actor = RslRlMLPModelCfg(
-        hidden_dims=[256, 128, 64],
+        hidden_dims=[512, 256, 128],
         activation="elu",
         obs_normalization=True,
         # small start noise: the wheel action is scaled by 15 rad/s, so std 1.0 would spin the wheels wildly
         distribution_cfg=RslRlMLPModelCfg.GaussianDistributionCfg(init_std=0.5),
     )
     critic = RslRlMLPModelCfg(
-        hidden_dims=[256, 128, 64],
+        hidden_dims=[512, 256, 128],
         activation="elu",
         obs_normalization=True,
     )

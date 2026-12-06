@@ -58,8 +58,18 @@ LEGS = SceneEntityCfg("robot", joint_names=LEG_JOINTS, preserve_order=True)
 WHEELS = SceneEntityCfg("robot", joint_names=WHEEL_JOINTS, preserve_order=True)
 ALL_JOINTS = SceneEntityCfg("robot", joint_names=LEG_JOINTS + WHEEL_JOINTS, preserve_order=True)
 BASE = SceneEntityCfg("robot", body_names="base_link")
+LIMBS = SceneEntityCfg("robot", body_names=[".*_thigh_link", ".*_shin_link", ".*_wheel_link"])
 WHEEL_BODIES = SceneEntityCfg("robot", body_names=["left_wheel_link", "right_wheel_link"], preserve_order=True)
 
+
+##
+# Robustness ranges (domain randomization). Widen these to make the policy tougher; narrow them if it stops learning.
+##
+
+FRICTION_RANGE = (0.3, 1.4)  # tyre-floor friction: wet/polished tile (0.3) ... rubber mat (1.4)
+BASE_MASS_SCALE = (0.85, 1.30)  # body 0.80 kg -> 0.68 ... 1.04 kg (phone case, extra battery, cables, glue)
+LIMB_MASS_SCALE = (0.85, 1.15)  # thighs, shins, wheels: print density / infill, motor variation
+BASE_COM_RANGE = {"x": (-0.02, 0.02), "y": (-0.01, 0.01), "z": (-0.02, 0.02)}  # m
 
 ##
 # Physics backend presets (select with ``physics=<name>`` on the command line; default = Newton MJWarp)
@@ -103,11 +113,15 @@ class LocomotionSceneCfg(InteractiveSceneCfg):
         prim_path="/World/ground",
         terrain_type="plane",
         collision_group=-1,
+        # Newton/MuJoCo combine two shapes' friction with max(). PhysX is told to do the same ("max" wins over the
+        # robot's default "average"). The ground sits at the bottom of FRICTION_RANGE, so the effective tyre-floor
+        # friction is exactly the value randomized on the robot, on every backend.
         physics_material=sim_utils.PhysxRigidBodyMaterialCfg(
-            friction_combine_mode="multiply",
-            restitution_combine_mode="multiply",
-            static_friction=1.0,
-            dynamic_friction=1.0,
+            friction_combine_mode="max",
+            restitution_combine_mode="min",
+            static_friction=FRICTION_RANGE[0],
+            dynamic_friction=FRICTION_RANGE[0],
+            restitution=0.0,
         ),
         debug_vis=False,
     )
@@ -183,6 +197,10 @@ class ObservationsCfg:
         def __post_init__(self):
             self.enable_corruption = True
             self.concatenate_terms = True
+            # last 10 steps (0.1 s) of every term: lets the policy feel the floor grip and the load from how the
+            # robot answered its recent actions (implicit system identification). 25 x 10 = 250 inputs.
+            self.history_length = 10
+            self.flatten_history_dim = True
 
     @configclass
     class CriticCfg(ObsGroup):
@@ -192,6 +210,7 @@ class ObservationsCfg:
         base_ang_vel = ObsTerm(func=mdp.base_ang_vel)
         projected_gravity = ObsTerm(func=mdp.projected_gravity)
         base_height = ObsTerm(func=mdp.base_pos_z)
+        body_mass = ObsTerm(func=mdp.body_mass, params={"asset_cfg": SceneEntityCfg("robot", body_names=".*")})
         velocity_commands = ObsTerm(func=mdp.generated_commands, params={"command_name": "base_velocity"})
         leg_pos = ObsTerm(func=mdp.joint_pos_rel, params={"asset_cfg": LEGS})
         leg_vel = ObsTerm(func=mdp.joint_vel_rel, params={"asset_cfg": LEGS})
@@ -210,16 +229,17 @@ class ObservationsCfg:
 class EventCfg:
     """Domain randomization (startup), randomized resets, and pushes."""
 
-    # -- startup: one draw per robot for the whole run
+    # -- startup: one draw per robot for the whole run (4096 robots = 4096 different floors / builds)
     physics_material = EventTerm(
         func=mdp.randomize_rigid_body_material,
         mode="startup",
         params={
             "asset_cfg": SceneEntityCfg("robot", body_names=".*"),
-            "static_friction_range": (0.5, 1.2),  # TPU tyre on tile, wood, carpet
-            "dynamic_friction_range": (0.4, 1.0),
+            "static_friction_range": FRICTION_RANGE,
+            "dynamic_friction_range": (FRICTION_RANGE[0], FRICTION_RANGE[1] - 0.1),
             "restitution_range": (0.0, 0.1),
             "num_buckets": 64,
+            "make_consistent": True,  # dynamic <= static (PhysX); Newton has one coefficient
         },
     )
     base_mass = EventTerm(
@@ -227,7 +247,18 @@ class EventCfg:
         mode="startup",
         params={
             "asset_cfg": BASE,
-            "mass_distribution_params": (0.9, 1.15),  # 0.80 kg body: printed-part density, wiring, glue
+            "mass_distribution_params": BASE_MASS_SCALE,
+            "operation": "scale",
+            "distribution": "uniform",
+            "recompute_inertia": True,
+        },
+    )
+    limb_mass = EventTerm(
+        func=mdp.randomize_rigid_body_mass,
+        mode="startup",
+        params={
+            "asset_cfg": LIMBS,
+            "mass_distribution_params": LIMB_MASS_SCALE,
             "operation": "scale",
             "distribution": "uniform",
             "recompute_inertia": True,
@@ -236,18 +267,15 @@ class EventCfg:
     base_com = EventTerm(
         func=mdp.randomize_rigid_body_com,
         mode="startup",
-        params={
-            "asset_cfg": BASE,
-            "com_range": {"x": (-0.01, 0.01), "y": (-0.005, 0.005), "z": (-0.01, 0.01)},
-        },
+        params={"asset_cfg": BASE, "com_range": BASE_COM_RANGE},
     )
     leg_gains = EventTerm(
         func=mdp.randomize_actuator_gains,
         mode="startup",
         params={
             "asset_cfg": LEGS,
-            "stiffness_distribution_params": (0.8, 1.2),
-            "damping_distribution_params": (0.7, 1.3),
+            "stiffness_distribution_params": (0.7, 1.3),
+            "damping_distribution_params": (0.6, 1.5),
             "operation": "scale",
             "distribution": "uniform",
         },
@@ -257,7 +285,28 @@ class EventCfg:
         mode="startup",
         params={
             "asset_cfg": WHEELS,
-            "damping_distribution_params": (0.7, 1.3),
+            "damping_distribution_params": (0.6, 1.5),
+            "operation": "scale",
+            "distribution": "uniform",
+        },
+    )
+    leg_joint_params = EventTerm(  # gearbox friction and reflected rotor inertia differ servo to servo
+        func=mdp.randomize_joint_parameters,
+        mode="startup",
+        params={
+            "asset_cfg": LEGS,
+            "friction_distribution_params": (0.5, 2.0),
+            "armature_distribution_params": (0.7, 1.3),
+            "operation": "scale",
+            "distribution": "uniform",
+        },
+    )
+    wheel_joint_params = EventTerm(  # bearing drag and cogging
+        func=mdp.randomize_joint_parameters,
+        mode="startup",
+        params={
+            "asset_cfg": WHEELS,
+            "friction_distribution_params": (0.5, 3.0),
             "operation": "scale",
             "distribution": "uniform",
         },
@@ -296,8 +345,16 @@ class EventCfg:
     push_robot = EventTerm(
         func=mdp.push_by_setting_velocity,
         mode="interval",
-        interval_range_s=(6.0, 10.0),
-        params={"velocity_range": {"x": (-0.4, 0.4), "y": (-0.2, 0.2), "yaw": (-0.6, 0.6)}},
+        interval_range_s=(4.0, 8.0),
+        params={
+            "velocity_range": {
+                "x": (-0.6, 0.6),
+                "y": (-0.3, 0.3),
+                "roll": (-0.3, 0.3),
+                "pitch": (-0.6, 0.6),
+                "yaw": (-1.0, 1.0),
+            }
+        },
     )
 
 

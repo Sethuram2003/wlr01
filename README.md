@@ -57,18 +57,49 @@ Then run the same commands; `--extra importers` is not needed. The body and join
 | Rates | physics 500 Hz (dt 2 ms), policy 100 Hz (decimation 5), episodes 20 s |
 | Physics | Newton MJWarp by default; `physics=isaacsim_physx` / `ovphysx` presets |
 | Actions (6) | `[L hip, L knee, R hip, R knee]` position offsets from the stance × 0.25 rad, then `[L wheel, R wheel]` velocity targets × 15 rad/s |
-| Policy obs (25) | gyro (3), gravity direction (3), command (3), leg positions − stance (4), leg speeds (4), wheel speeds (2), last action (6). Noise on every sensor; IMU delay 0–1 step |
-| Critic obs | the same without noise + true base linear velocity + base height (asymmetric actor-critic) |
+| Policy obs (250) | **last 10 steps (0.1 s)** of: gyro (3), gravity direction (3), command (3), leg positions − stance (4), leg speeds (4), wheel speeds (2), last action (6). Noise on every sensor; IMU delay 0–1 step. The history lets the policy feel grip and load |
+| Critic obs | current values without noise + true base linear velocity + base height + every link's randomized mass (asymmetric actor-critic) |
 | Commands | vx ∈ [−0.8, 0.8] m/s, wz ∈ [−2, 2] rad/s, vy = 0; 15 % of robots get "stand still"; resampled every 5–10 s |
 | Rewards | track vx/vy (exp, σ 0.25), track yaw rate (exp, σ 0.5), fall −10, flat body, height 0.157 m, low vertical/roll/pitch rates, legs near stance and left = right, wheels stay on the ground, quiet when commanded to stand, low torque/acceleration/action rate, joint limits |
 | Terminations | timeout, tilt > 52°, base below 0.07 m |
-| Randomization | friction 0.5–1.2, body mass ×0.9–1.15, body CoM ±10 mm, servo gains ×0.8–1.2, wheel damping ×0.7–1.3, actuator delay 2–8 ms, start tilt ±0.2 rad pitch, start velocities, joint offsets ±0.1 rad, shoves every 6–10 s |
+| Randomization | see *Robustness* below |
 
 Files:
 - `src/wlr01/assets/wlr01.py`: articulation and actuator models, robot constants.
 - `src/wlr01/tasks/locomotion/config/robot/env_cfg.py`: scene, MDP and timing.
 - `src/wlr01/tasks/locomotion/mdp/rewards.py`: three custom rewards (`leg_symmetry_l2`, `stand_still_l2`, `wheel_lift`).
-- `.../agents/rsl_rl_ppo_cfg.py`: PPO ([256, 128, 64] ELU, obs normalization, init std 0.5, 3000 iterations).
+- `src/wlr01/tasks/locomotion/mdp/observations.py`: privileged `body_mass` for the critic.
+- `.../agents/rsl_rl_ppo_cfg.py`: PPO ([512, 256, 128] ELU, obs normalization, init std 0.5, 5000 iterations).
+
+## Robustness (domain randomization)
+
+Every robot gets its own floor and build at startup (4096 different ones). The ranges are at the top of `env_cfg.py`:
+
+| What | Range | Real-world reason |
+|---|---|---|
+| Tyre-floor friction (each wheel separately) | 0.3–1.4 (`FRICTION_RANGE`) | wet or polished tile ... rubber mat |
+| Body mass | ×0.85–1.30 (`BASE_MASS_SCALE`): 0.68–1.04 kg | phone case, bigger battery, cables, glue |
+| Thigh / shin / wheel masses | ×0.85–1.15 (`LIMB_MASS_SCALE`) | print density, infill, motor-to-motor spread |
+| Body centre of mass | x ±20, y ±10, z ±20 mm (`BASE_COM_RANGE`) | battery or phone not centred |
+| Servo Kp / Kd | ×0.7–1.3 / ×0.6–1.5 | servo-to-servo spread, battery voltage |
+| Servo gearbox friction / armature | ×0.5–2.0 / ×0.7–1.3 | wear, temperature |
+| Wheel damping / bearing friction | ×0.6–1.5 / ×0.5–3.0 | SimpleFOC tuning, cogging |
+| Actuator delay | 2–8 ms | bus + USB latency |
+| Shoves | every 4–8 s, up to 0.6 m/s forward, 0.3 sideways, 0.6 rad/s pitch, 1 rad/s yaw | bumps, kicks |
+| Start state | pitch ±0.2 rad, moving, joint offsets ±0.1 rad | put down crooked |
+
+Friction is combined as max(tyre, ground) on every backend. Newton/MuJoCo always does this, and PhysX is set to "max". The ground sits at 0.3, so the randomized tyre value is the real grip.
+
+**Test a specific case in play** with Hydra overrides (here: slippery floor + heavy body):
+```bash
+uv run isaaclab play --rl_library rsl_rl --task Wlr01-Locomotion-Robot --num_envs 16 --checkpoint latest \
+  physics=isaacsim_physx --viz kit \
+  env.events.physics_material.params.static_friction_range="[0.3,0.3]" \
+  env.events.physics_material.params.dynamic_friction_range="[0.3,0.3]" \
+  env.events.base_mass.params.mass_distribution_params="[1.3,1.3]"
+```
+
+**If training stalls** (robots never stop falling): narrow the ranges first, for example friction (0.5, 1.2) and body mass (0.9, 1.15). Train, then widen them again and continue with `--checkpoint <that run's model>`. The network shape doesn't change, so the checkpoint loads.
 
 ## Actuator models: estimates to replace before sim-to-real [I]
 
@@ -86,7 +117,7 @@ After you measure:
 ## Deploying to the real robot (outline)
 
 - `play` exports the trained policy next to the checkpoint (`exported/policy.onnx` and `policy.pt`). It runs on the iPhone through Core ML / ONNX Runtime at 100 Hz.
-- **Inputs:**
+- **Inputs** (keep a rolling buffer of the last 10 steps; Isaac Lab flattens history per term, oldest first, then concatenates the terms in the order listed):
   - Phone gyro and gravity, rotated from the Core Motion device frame into base_link:
     - device x → +Z (robot up);
     - device y → −Y (robot right);
