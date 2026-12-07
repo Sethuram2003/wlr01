@@ -34,7 +34,6 @@ import argparse
 import contextlib
 import glob
 import logging
-import math
 import os
 import random
 import sys
@@ -63,7 +62,7 @@ from isaaclab_tasks.utils import resolve_task_config, setup_preset_cli
 import wlr01.tasks  # noqa: F401  (registers the WLR-01 tasks)
 from wlr01 import interface as io
 from wlr01.robot_constants import LEG_JOINTS, LEG_TARGET_LIMITS, NOMINAL_LEG_POS, WHEEL_JOINTS, WHEEL_VELOCITY
-from wlr01.supervisor import Mode, Supervisor, SupervisorCfg
+from wlr01.supervisor import Mode, Supervisor, SupervisorCfg, estimate_base_height, is_down, tilt_angle
 
 logger = logging.getLogger("supervisor_play")
 
@@ -191,11 +190,13 @@ class Stats:
             counts[s.mode] += 1
         mean_t = sum(self.recovery_times) / len(self.recovery_times) if self.recovery_times else float("nan")
         helpless = sum(1 for s in sups if s.needs_help)
+        # down by height but not by tilt: resting on the body edge with the wheels on the ground
+        sitting = sum(1 for s in sups if s.height < s.cfg.fall_height and not s.tilt > s.cfg.fall_tilt)
         return (
             f"t={t:7.1f}s | loco {counts[Mode.LOCOMOTION]:3d}  recov {counts[Mode.RECOVERY]:3d}  "
             f"limp {counts[Mode.LIMP]:3d}  fault {counts[Mode.FAULT]:3d} | falls {self.falls}  "
             f"got up {self.recoveries} (mean {mean_t:.2f}s)  timeouts {self.timeouts}  "
-            f"fell w/o get-up {self.limp_falls}  needs help now {helpless}  faults {self.faults}"
+            f"fell w/o get-up {self.limp_falls}  sitting now {sitting}  needs help now {helpless}  faults {self.faults}"
         )
 
 
@@ -354,9 +355,10 @@ def main(argv: list[str] | None = None) -> None:
         stats = Stats()
 
         def start(i: int, s: dict) -> None:
-            """(Re)start robot i like the app does: balancing if it stands, else straight into get-up/LIMP."""
-            tilt = math.acos(max(-1.0, min(1.0, -s["projected_gravity"][i][2])))
-            sups[i].reset(Mode.LOCOMOTION if tilt < sup_cfg.fall_tilt else Mode.LIMP)
+            """(Re)start robot i like the app does: balancing if it stands, else (lying, sitting) get-up/LIMP."""
+            g = s["projected_gravity"][i]
+            down = is_down(tilt_angle(g), estimate_base_height(s["leg_pos"][i], g), sup_cfg)
+            sups[i].reset(Mode.LIMP if down else Mode.LOCOMOTION)
             hists[i].reset()
             last_ref[i] = [0.0] * io.NUM_ACTIONS
 

@@ -7,13 +7,20 @@
 
 Every episode starts in a state the supervisor hands over in (``mdp.reset_recovery_start``):
 
-* 50 % lying face-down / face-up, 15 % on a side (dropped, legs in the stance or anywhere in their range);
-* 25 % mid-fall: wheels on the ground, body tilted 30-63 deg and still rotating into the fall;
-* 10 % nearly upright: a hand-over of a robot that turns out not to have fallen; it must just settle and hold.
+* 40 % lying face-down / face-up, 12 % on a side (dropped, legs in the stance or anywhere in their range);
+* 20 % mid-fall: wheels on the ground, body tilted 30-63 deg and still rotating into the fall;
+* 15 % sitting: resting on the edge of the body and both wheels, leaning 20-63 deg forward or backward;
+* 8 % crouched: upright on the wheels in a deep squat (base 10-14 cm instead of 15.7 cm);
+* 5 % nearly upright: a hand-over of a robot that turns out not to have fallen; it must just settle and hold.
 
 The policy is rewarded for getting upright, up to the stance height, into the stance pose and still, and above all
 for meeting the supervisor's *ready* test (the exact condition for handing back to locomotion), every step it holds
 it. The episode never ends early: 8 s = the supervisor's recovery timeout.
+
+Sitting is statically stable and nearly upright, so without care it is a local optimum (no balancing, most of the
+uprightness reward). Hence: a height reward with a slope all the way down to the body-on-the-ground height, the
+rest reward paid only at the stance height, a penalty for sitting (the supervisor's *down* by height), and sitting
+and crouched starts so the policy practises standing up from there.
 
 Same robot, randomization, physics, 250 inputs and 6 outputs as the locomotion task (``wlr01/interface.py``). The
 only interface differences: the drive command is always zero, and the leg action scale is 0.75 rad (full joint
@@ -27,7 +34,7 @@ from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.utils import configclass
 
 from wlr01.interface import RECOVERY_LEG_SCALE
-from wlr01.robot_constants import LEG_JOINTS, NOMINAL_BASE_HEIGHT, WHEEL_RADIUS
+from wlr01.robot_constants import BODY_ON_GROUND_HEIGHT, LEG_JOINTS, NOMINAL_BASE_HEIGHT, WHEEL_RADIUS
 
 from ... import mdp
 from ..robot.env_cfg import LEGS, SUPERVISOR, WHEEL_BODIES, WHEELS, EventCfg, LocomotionEnvCfg
@@ -63,7 +70,14 @@ class RecoveryEventCfg(EventCfg):
         mode="reset",
         params={
             "leg_cfg": LEGS,
-            "mode_weights": {"lying": 0.50, "side": 0.15, "tipping": 0.25, "standing": 0.10},
+            "mode_weights": {
+                "lying": 0.40,
+                "side": 0.12,
+                "tipping": 0.20,
+                "sitting": 0.15,
+                "crouched": 0.08,
+                "standing": 0.05,
+            },
             "probability": 1.0,
         },
     )
@@ -75,14 +89,28 @@ class RecoveryRewardsCfg:
 
     # -- getting up (dense)
     upright = RewTerm(func=mdp.upright, weight=2.0)
-    upright_height = RewTerm(
+    upright_height = RewTerm(  # sharp: the exact stance height
         func=mdp.upright_height_exp, weight=2.0, params={"target_height": NOMINAL_BASE_HEIGHT, "std": 0.03}
     )
+    height_progress = RewTerm(  # broad: a slope from sitting / squatting all the way up to the stance height
+        func=mdp.upright_height_linear,
+        weight=2.0,
+        params={"target_height": NOMINAL_BASE_HEIGHT, "floor_height": BODY_ON_GROUND_HEIGHT},
+    )
     flat_orientation_l2 = RewTerm(func=mdp.flat_orientation_l2, weight=-1.0)
+    sitting = RewTerm(  # resting on the body edge with the wheels down: the supervisor would call that a fall
+        func=mdp.low_base,
+        weight=-1.0,
+        params={"min_height": SUPERVISOR.fall_height, "max_tilt": SUPERVISOR.fall_tilt},
+    )
 
     # -- finish like the locomotion policy expects: in the stance, at rest, on both wheels
     stance_pose = RewTerm(func=mdp.stance_pose_exp, weight=1.0, params={"asset_cfg": LEGS, "std": 0.35})
-    still = RewTerm(func=mdp.still_upright_exp, weight=1.0, params={"ang_vel_std": 1.0, "lin_vel_std": 0.3})
+    still = RewTerm(  # only at the stance height: sitting or squatting still earns nothing
+        func=mdp.still_upright_exp,
+        weight=1.0,
+        params={"ang_vel_std": 1.0, "lin_vel_std": 0.3, "min_height": NOMINAL_BASE_HEIGHT - 0.03},
+    )
     leg_symmetry = RewTerm(
         func=mdp.leg_symmetry_l2,
         weight=-0.5,
@@ -136,7 +164,7 @@ class RecoveryTerminationsCfg:
 
 @configclass
 class RecoveryEnvCfg(LocomotionEnvCfg):
-    """WLR-01 recovery: get up from lying, side and mid-fall starts, finish ready for the locomotion policy."""
+    """WLR-01 recovery: get up from lying, side, mid-fall, sitting and crouched starts, finish ready for locomotion."""
 
     commands: RecoveryCommandsCfg = RecoveryCommandsCfg()
     rewards: RecoveryRewardsCfg = RecoveryRewardsCfg()

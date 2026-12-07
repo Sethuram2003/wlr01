@@ -9,7 +9,7 @@ Built on the locomotion task (its actions are the locomotion units; the script c
 
 * no fall terminations: the supervisor, not a reset, has to deal with falls;
 * hard shoves every 4-8 s that knock some robots over;
-* 30 % of the episodes start on the ground (lying, side or mid-fall);
+* 30 % of the episodes start on the ground (lying, side, mid-fall or sitting on the body edge);
 * long episodes (60 s) and no IMU delay / noise, so the script can check its own observation pipeline against the
   environment's exactly (it adds sensor noise itself when asked).
 """
@@ -32,7 +32,7 @@ class SupervisorEventCfg(EventCfg):
         mode="reset",
         params={
             "leg_cfg": LEGS,
-            "mode_weights": {"lying": 0.5, "side": 0.15, "tipping": 0.35},
+            "mode_weights": {"lying": 0.4, "side": 0.1, "tipping": 0.3, "sitting": 0.2},
             "probability": 0.3,
         },
     )

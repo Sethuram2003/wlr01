@@ -98,7 +98,7 @@ ACTION_REF_SCALES = {"leg_pos": LEG_REF_SCALE, "wheel_vel": WHEEL_REF_SCALE}
 """Units of the ``actions`` input, identical for both policies."""
 SUPERVISOR = SupervisorCfg()
 FALL_TILT = SUPERVISOR.fall_tilt  # rad, 50 deg: locomotion episodes end here, the supervisor hands over here
-MIN_BASE_HEIGHT = 0.07  # m: body on the ground (full crouch is still 0.10 m)
+MIN_BASE_HEIGHT = SUPERVISOR.fall_height  # m, 9 cm: sitting on the body edge (full crouch on the wheels: 10 cm)
 
 ##
 # Physics backend presets (select with ``physics=<name>`` on the command line; default = Newton MJWarp)

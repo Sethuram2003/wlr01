@@ -10,7 +10,7 @@ Isaac Lab task package for **WLR-01 v5.1**. It's a 1.56 kg two-wheeled legged ro
 | Task | Policy learns to | Episode ends on |
 |---|---|---|
 | `Wlr01-Locomotion-Robot` | stand and balance at exactly 0.157 m with the body (and the iPhone) level and steady; drive forward/backward (±0.8 m/s); turn left/right (±2 rad/s); ride out shoves | a fall (tilt > 50°), body on the ground, 20 s |
-| `Wlr01-Recovery-Robot` | get back onto the wheels from lying face-down/up, on a side or mid-fall, and finish in the stance, at rest, ready to hand back | 8 s only (it must get up from anything) |
+| `Wlr01-Recovery-Robot` | get back onto the wheels from lying face-down/up, on a side, mid-fall, sitting on the body edge or squatting, and finish in the stance, at rest, ready to hand back | 8 s only (it must get up from anything) |
 
 `Wlr01-Supervisor-Play` is not a training task: it's the world for `scripts/supervisor_play.py`, which runs both policies under the supervisor and shoves the robots over.
 
@@ -53,7 +53,7 @@ Logs: `logs/rsl_rl/wlr01_locomotion/` and `logs/rsl_rl/wlr01_recovery/` (`uv run
 
 **Expected progress, recovery:**
 - `Episode_Reward/upright` rises first (it learns to roll back over), then `upright_height`, then `handover_ready`.
-- `handover_ready` is the success measure: 3.0 × the share of the 8 s it spends ready to hand over. A robot that gets up in 2 s and then holds scores about 2.2. Side falls (15 % of starts) may never get there; see below.
+- `handover_ready` is the success measure: 3.0 × the share of the 8 s it spends ready to hand over. A robot that gets up in 2 s and then holds scores about 2.2. Side falls (12 % of starts) may never get there; see below.
 - Expect first get-ups after ~500–1500 iterations; run the full 4000.
 
 **Using your own converted USD instead of the URDF:**
@@ -81,7 +81,7 @@ Plain Python, deterministic, unit-tested (`tests/test_supervisor.py`), meant to 
 
 | From → to | When |
 |---|---|
-| LOCOMOTION → RECOVERY | tilt > 50° for 0.3 s (a stumble it catches doesn't count) |
+| LOCOMOTION → RECOVERY | *down* for 0.3 s (a stumble it catches doesn't count). Down = tilt > 50° **or** estimated base height < 9 cm: the height catches a robot sitting on its body edge with both wheels down, which leans only 30–65° |
 | LOCOMOTION → LIMP | the same, but get-up is off or 3 attempts in a row failed (`needs_help`) |
 | RECOVERY → LOCOMOTION | *ready* for 0.5 s: tilt < 15°, height (from the leg angles) within 2 cm of 0.157 m, gyro < 0.5 rad/s, every leg joint within 0.3 rad of the stance |
 | RECOVERY → LIMP | not ready after 8 s (the recovery episode length); retried after 2 s in LIMP, up to 3 attempts |
@@ -92,7 +92,7 @@ Plain Python, deterministic, unit-tested (`tests/test_supervisor.py`), meant to 
 - After entering LOCOMOTION the drive command is held at 0 for 1 s, then ramped in over 0.5 s.
 - The 50°/15° gap and the hold timers give hysteresis, so the policies can't flicker.
 - The recovery task's success reward (`handover_ready`) uses exactly the supervisor's *ready* numbers, and the locomotion task's fall termination uses its 50°. Both read `SupervisorCfg`, so they can't drift apart.
-- Hand-overs are trained on both sides: locomotion starts tilted up to 17°, moving, with legs up to 0.15 rad off (recovery's finish), and recovery starts 25 % mid-fall (locomotion's hand-over) and 10 % nearly upright (a false alarm).
+- Hand-overs are trained on both sides: locomotion starts tilted up to 17°, moving, with legs up to 0.15 rad off (recovery's finish), and recovery starts 20 % mid-fall (locomotion's hand-over) and 5 % nearly upright (a false alarm).
 
 **`scripts/supervisor_play.py`** is a dress rehearsal of the app. It builds the inputs with `interface.py`, runs `Supervisor` per robot and converts outputs to targets like the robot will:
 - It first checks its own input pipeline against the environment's observations for 100 steps and stops if any term differs (catches layout or unit mistakes before deployment).
@@ -109,7 +109,7 @@ Plain Python, deterministic, unit-tested (`tests/test_supervisor.py`), meant to 
 | Physics | Newton MJWarp by default; `physics=isaacsim_physx` / `ovphysx` presets |
 | Critic obs | current values without noise + true base linear velocity + base height + every link's randomized mass (asymmetric actor-critic) |
 | Commands | vx ∈ [−0.8, 0.8] m/s, wz ∈ [−2, 2] rad/s, vy = 0; 15 % of robots get "stand still"; resampled every 5–10 s |
-| Terminations | timeout; tilt > 50°; base below 0.07 m; simulation blow-up |
+| Terminations | timeout; tilt > 50°; base below 0.09 m (the supervisor's `fall_height`); simulation blow-up |
 
 | Group | Terms (weight) | When |
 |---|---|---|
@@ -126,7 +126,7 @@ The body is kept level with a strong weight. That works because the legs can mov
 
 | Part | Setting |
 |---|---|
-| Start states (`mdp.reset_recovery_start`) | 50 % lying face-down/up (tilt 69–100°), 15 % on a side, both dropped from 0.25 m with legs in the stance (40 %) or anywhere in range; 25 % mid-fall (wheels on the ground, tilt 29–63°, rotating 0.3–2.5 rad/s into the fall); 10 % nearly upright (< 14°) |
+| Start states (`mdp.reset_recovery_start`) | 40 % lying face-down/up (tilt 69–100°), 12 % on a side, both dropped from 0.25 m with legs in the stance (40 %) or anywhere in range; 20 % mid-fall (wheels on the ground, tilt 29–63°, rotating 0.3–2.5 rad/s into the fall); 15 % sitting (resting on the body edge and both wheels, leaning 20–63°, legs squatted or random); 8 % squatting upright on the wheels (base 10–14 cm); 5 % nearly upright (< 14°) |
 | Command | always 0 (same input as locomotion) |
 | Leg action scale | 0.75 rad (full joint range); the "last sent targets" input stays in 0.25 rad units |
 | Episodes | 8 s, ends only on timeout or a simulation blow-up |
@@ -135,14 +135,15 @@ The body is kept level with a strong weight. That works because the legs can mov
 
 | Group | Terms (weight) |
 |---|---|
-| Get up | uprightness (2.0); height × uprightness (2.0, σ 3 cm), so lifting a lying body pays nothing; body level (−1.0) |
-| Finish like locomotion expects | legs in the stance (1.0, σ 0.35 rad); come to rest (1.0); left = right (−0.5); both wheels down (−10) |
+| Get up | uprightness (2.0); height × uprightness, sharp (2.0, σ 3 cm) and linear from body-on-the-ground 4.5 cm up to 15.7 cm (2.0), so lifting a lying body pays almost nothing but every centimetre of rising from a sit does; sitting (−1.0: not lying but base < 9 cm); body level (−1.0) |
+| Finish like locomotion expects | legs in the stance (1.0, σ 0.35 rad); come to rest (1.0, only with the base above 12.7 cm: resting while sitting earns nothing); left = right (−0.5); both wheels down (−10) |
 | Success | `handover_ready` (3.0): the supervisor's ready test, every step it holds |
 | Protect the phone | body falling faster than 0.5 m/s (−2 × excess²), after the first 0.5 s (the reset drop) |
 | Protect the servos | torque (−1e−3), torque asked beyond what the servo can give (−5e−3), acceleration, action changes, joint limits, wheel speed |
 
 **What to expect:**
 - **Face-down and face-up** are the main target: the hips swing −45°…145° in the pitch plane with 2.94 Nm, enough in principle to lever the 0.8 kg body back over the wheels. Unproven until training shows it.
+- **Sitting** (on the body edge with both wheels down, or squatting low) is stable and nearly upright, so a policy can settle there instead of balancing. The sitting penalty, the linear height reward and the height-gated rest reward remove that payoff; `Episode_Reward/sitting` should go to about 0 and `supervisor_play.py` prints `sitting now` (should stay 0 apart from brief passes). If robots still sit, raise the `sitting` weight to −2 before anything else.
 - **Side falls** may be impossible (no hip-roll joint). If `handover_ready` plateaus at about 85 % of what front/back starts reach, drop `side` from `mode_weights` in `config/recovery/env_cfg.py` (`RecoveryEventCfg`) so training isn't wasted on them; the supervisor's timeout and LIMP handle a side fall on the real robot.
 - **Real robot:**
   - every fall hits the phone and the deck: fit a bumper or a rugged case before testing recovery;

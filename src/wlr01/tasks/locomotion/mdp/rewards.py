@@ -12,7 +12,11 @@ reward.
 
 Recovery: the robot starts fallen and the episode never ends early. Dense terms pull it upright and up to the
 stance height; :func:`handover_ready` pays the exact condition under which the supervisor hands control back to
-the locomotion policy.
+the locomotion policy. *Sitting* (resting on the body edge and both wheels, or squatting low on the wheels) is
+statically stable and upright enough to collect the uprightness reward without the risk of balancing, so it is a
+trap unless: the height reward has a gradient all the way down (:func:`upright_height_linear`), resting pays only
+at the stance height (``still_upright_exp(min_height=...)``) and being low while not lying is penalized
+(:func:`low_base`).
 """
 
 from __future__ import annotations
@@ -196,6 +200,34 @@ def upright_height_exp(
     return torch.exp(-torch.square(err) / std**2) * upright(env, asset_cfg)
 
 
+def upright_height_linear(
+    env: ManagerBasedRLEnv,
+    target_height: float,
+    floor_height: float,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """Tent-shaped height reward times smooth uprightness: 1 at ``target_height``, 0 at ``floor_height`` and below
+    (and as far above the target). Unlike the sharp exp term it still has a slope at sitting/crouch heights."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    span = max(target_height - floor_height, 1e-6)
+    tent = torch.clamp(1.0 - (_base_height(env, asset) - target_height).abs() / span, min=0.0)
+    return tent * upright(env, asset_cfg)
+
+
+def low_base(
+    env: ManagerBasedRLEnv,
+    min_height: float,
+    max_tilt: float,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """1.0 while the body is not lying (tilt < ``max_tilt``) but the base is below ``min_height``: sitting on the
+    body edge. Use a negative weight; with ``min_height`` / ``max_tilt`` = the supervisor's ``fall_height`` /
+    ``fall_tilt`` this is exactly what the supervisor treats as *down* while tilted less than 50 deg."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    low = _base_height(env, asset) < min_height
+    return low.float() * upright_mask(env, max_tilt, asset_cfg.name)
+
+
 def stance_pose_exp(
     env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, std: float, max_tilt: float = UPRIGHT_TILT
 ) -> torch.Tensor:
@@ -211,14 +243,20 @@ def still_upright_exp(
     ang_vel_std: float,
     lin_vel_std: float,
     max_tilt: float = UPRIGHT_TILT,
+    min_height: float | None = None,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
 ) -> torch.Tensor:
-    """Come to rest once upright: exp(-|w|^2 / s_w^2 - |v_xy|^2 / s_v^2), gated by the upright mask."""
+    """Come to rest once upright: exp(-|w|^2 / s_w^2 - |v_xy|^2 / s_v^2), gated by the upright mask.
+
+    ``min_height``: pay only with the base at least this high, so resting while sitting or squatting earns nothing.
+    """
     asset: Articulation = env.scene[asset_cfg.name]
     w2 = torch.sum(torch.square(asset.data.root_ang_vel_b.torch), dim=1)
     v2 = torch.sum(torch.square(asset.data.root_lin_vel_b.torch[:, :2]), dim=1)
-    still = torch.exp(-w2 / ang_vel_std**2 - v2 / lin_vel_std**2)
-    return still * upright_mask(env, max_tilt, asset_cfg.name)
+    still = torch.exp(-w2 / ang_vel_std**2 - v2 / lin_vel_std**2) * upright_mask(env, max_tilt, asset_cfg.name)
+    if min_height is not None:
+        still = still * (_base_height(env, asset) >= min_height).float()
+    return still
 
 
 def handover_ready(

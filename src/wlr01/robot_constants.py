@@ -34,6 +34,12 @@ HALF_TRACK = 0.0885  # m, wheel centre to the robot centre line
 THIGH_LENGTH = 0.085  # m, hip axis -> knee axis
 SHIN_LENGTH = 0.085  # m, knee axis -> wheel axle
 
+BODY_HULL_XZ = ((-0.060, -0.045), (0.043, -0.045), (0.043, 0.040), (-0.043, 0.040), (-0.060, 0.001))
+"""Outline of the body's lower collision boxes (main box + rear servo bay) in base_link x-z [m]. The body rests on
+the ground through these points; ``BODY_HULL_XZ[0..1]`` z = -0.045 is the bottom face."""
+BODY_HALF_WIDTH = 0.066  # m, half the main body box width (y)
+BODY_ON_GROUND_HEIGHT = 0.045  # m, base_link height when the upright body lies flat on its bottom face
+
 ##
 # Joint limits (URDF) and the soft limits used for action clipping
 ##

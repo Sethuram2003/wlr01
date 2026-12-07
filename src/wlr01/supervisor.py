@@ -19,13 +19,16 @@ Modes:
 
 Transitions (all thresholds in :class:`SupervisorCfg`):
 
-* LOCOMOTION -> RECOVERY: tilt > ``fall_tilt`` (50 deg) for ``fall_hold_s`` (0.3 s). If get-up is disabled or the
-  attempt budget is used up: -> LIMP instead.
+* LOCOMOTION -> RECOVERY: *down* for ``fall_hold_s`` (0.3 s). Down = tilt > ``fall_tilt`` (50 deg) **or** estimated
+  base height < ``fall_height`` (9 cm): the second catches a robot *sitting* on the edge of its body with both
+  wheels on the ground (tilt 30-65 deg, base 6-8 cm), which the tilt alone misses below 50 deg. If get-up is
+  disabled or the attempt budget is used up: -> LIMP instead.
 * RECOVERY -> LOCOMOTION: *ready* (tilt < 15 deg, estimated height within 2 cm of 0.157 m, gyro < 0.5 rad/s, every
   leg joint within 0.3 rad of the stance) continuously for ``ready_hold_s`` (0.5 s).
 * RECOVERY -> LIMP: no success within ``recovery_timeout_s`` (8 s, the recovery training episode length).
 * LIMP -> LOCOMOTION: ready for ``ready_hold_s`` (someone stood it up by hand, or it is upright at start-up).
-* LIMP -> RECOVERY: not ready, get-up allowed, attempts left, after ``limp_retry_s`` in LIMP.
+* LIMP -> RECOVERY: not ready (lying, sitting, crouched, ...), get-up allowed, attempts left, after
+  ``limp_retry_s`` in LIMP.
 * any -> FAULT: non-finite or stale sensor data, or :meth:`report_fault` (e.g. non-finite policy output).
 
 The two tilt thresholds (50 deg out, 15 deg back) and the hold timers give hysteresis: the policies cannot flicker.
@@ -67,6 +70,9 @@ class SupervisorCfg:
     allow_get_up: bool = True
     """False: a fall goes to LIMP (use this until the recovery policy has been tested on the bench)."""
     fall_tilt: float = math.radians(50.0)
+    fall_height: float = 0.09
+    """m. Estimated base height below this also counts as down: sitting on the body edge is 0.06-0.08 m, the
+    deepest crouch on the wheels 0.10 m, the stance 0.157 m. Also the locomotion task's ``base_too_low``."""
     fall_hold_s: float = 0.3
     ready_tilt: float = math.radians(15.0)
     ready_height_tol: float = 0.02  # m
@@ -122,6 +128,11 @@ def estimate_base_height(leg_pos: Sequence[float], projected_gravity: Sequence[f
     return 0.5 * (heights[0] + heights[1])
 
 
+def is_down(tilt: float, height: float, cfg: SupervisorCfg) -> bool:
+    """Fallen (tilted past ``fall_tilt``) or sitting/slumped (estimated base height below ``fall_height``)."""
+    return tilt > cfg.fall_tilt or height < cfg.fall_height
+
+
 ##
 # State machine
 ##
@@ -158,6 +169,7 @@ class Supervisor:
         self.tilt = math.nan
         self.height = math.nan
         self.ready = False
+        self.down = False
         if mode is Mode.LOCOMOTION:
             self.mode = Mode.LOCOMOTION
             self.time_in_mode = 0.0
@@ -236,8 +248,10 @@ class Supervisor:
             and leg_dev < cfg.ready_leg_dev
         )
 
+        self.down = is_down(self.tilt, self.height, cfg)
+
         self.time_in_mode += dt
-        self._fall_timer = self._fall_timer + dt if self.tilt > cfg.fall_tilt else 0.0
+        self._fall_timer = self._fall_timer + dt if self.down else 0.0
         self._ready_timer = self._ready_timer + dt if self.ready else 0.0
 
         if self.mode is Mode.LOCOMOTION:

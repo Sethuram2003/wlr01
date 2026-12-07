@@ -17,6 +17,7 @@ from .rewards import handover_ready as handover_ready
 from .rewards import is_fallen as is_fallen
 from .rewards import leg_deviation_l1 as leg_deviation_l1
 from .rewards import leg_symmetry_l2 as leg_symmetry_l2
+from .rewards import low_base as low_base
 from .rewards import stance_pose_exp as stance_pose_exp
 from .rewards import stand_still_l2 as stand_still_l2
 from .rewards import still_upright_exp as still_upright_exp
@@ -24,6 +25,7 @@ from .rewards import track_ang_vel_z_upright_exp as track_ang_vel_z_upright_exp
 from .rewards import track_lin_vel_xy_upright_exp as track_lin_vel_xy_upright_exp
 from .rewards import upright as upright
 from .rewards import upright_height_exp as upright_height_exp
+from .rewards import upright_height_linear as upright_height_linear
 from .rewards import upright_mask as upright_mask
 from .rewards import wheel_lift as wheel_lift
 from .terminations import invalid_state as invalid_state

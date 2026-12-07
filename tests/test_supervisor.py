@@ -216,3 +216,52 @@ def test_changed_flag_only_on_switch():
     sup.update(DT, pitched(1.5), STILL, NOMINAL_LEG_POS)
     sup.update(DT, pitched(1.5), STILL, NOMINAL_LEG_POS)
     assert sup.mode is Mode.RECOVERY
+
+
+# -- sitting / crouching
+
+SITTING_LEGS = (0.6, 2.38, 0.6, 2.38)  # knees folded, wheels ahead: rests on the rear body edge leaning back ~30 deg
+SITTING_GRAVITY = pitched(-0.53)
+CROUCH_LEGS = (1.19, 2.38, 1.19, 2.38)  # deepest squat with the axle under the hip, upright on the wheels
+
+
+def test_sitting_geometry():
+    cfg = SupervisorCfg()
+    h_sit = estimate_base_height(SITTING_LEGS, SITTING_GRAVITY)
+    assert 0.06 < h_sit < 0.08 and tilt_angle(SITTING_GRAVITY) < cfg.fall_tilt  # tilt alone would miss it
+    assert h_sit < cfg.fall_height
+    h_crouch = estimate_base_height(CROUCH_LEGS, LEVEL)
+    assert cfg.fall_height < h_crouch < 0.11  # a squat on the wheels is not a fall
+    # leaning hard while balancing in the stance is not "low" either (tilt decides there)
+    assert estimate_base_height(NOMINAL_LEG_POS, pitched(cfg.fall_tilt)) > cfg.fall_height + 0.02
+
+
+def test_sitting_in_locomotion_hands_to_recovery():
+    sup = standing()
+    assert run(sup, 0.25, gravity=SITTING_GRAVITY, legs=SITTING_LEGS) is Mode.LOCOMOTION  # needs the hold time
+    run(sup, 0.05)
+    assert run(sup, 0.31, gravity=SITTING_GRAVITY, legs=SITTING_LEGS) is Mode.RECOVERY
+    assert sup.down and sup.attempts == 1
+    # sitting is never "ready": recovery keeps going until it stands, then hands back
+    assert run(sup, 2.0, gravity=SITTING_GRAVITY, legs=SITTING_LEGS) is Mode.RECOVERY
+    assert run(sup, 2.0, legs=CROUCH_LEGS) is Mode.RECOVERY  # squatting upright is not ready either
+    assert run(sup, 0.55) is Mode.LOCOMOTION
+
+
+def test_startup_sitting_goes_to_recovery_and_squat_stays_in_locomotion():
+    sup = Supervisor()
+    sup.update(DT, SITTING_GRAVITY, STILL, SITTING_LEGS)
+    assert sup.mode is Mode.RECOVERY
+    sup = standing()
+    assert run(sup, 3.0, legs=CROUCH_LEGS) is Mode.LOCOMOTION and not sup.down
+
+
+def test_sitting_timeout_retries_then_needs_help():
+    cfg = SupervisorCfg()
+    sup = standing()
+    run(sup, 0.35, gravity=SITTING_GRAVITY, legs=SITTING_LEGS)
+    for attempt in range(1, cfg.max_recovery_attempts + 1):
+        assert sup.mode is Mode.RECOVERY and sup.attempts == attempt
+        assert run(sup, cfg.recovery_timeout_s, gravity=SITTING_GRAVITY, legs=SITTING_LEGS) is Mode.LIMP
+        run(sup, cfg.limp_retry_s + DT, gravity=SITTING_GRAVITY, legs=SITTING_LEGS)
+    assert sup.mode is Mode.LIMP and sup.needs_help
