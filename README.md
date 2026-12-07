@@ -6,7 +6,8 @@ Isaac Lab task package for **WLR-01 v5.1**. It's a 1.56 kg two-wheeled legged ro
 - an iPhone 15 Pro as the head and computer.
 
 One PPO policy learns to:
-- **stand and balance by itself**, recovering from tilted, moving starts and from shoves;
+- **stand and balance by itself** at exactly 0.157 m, with the body (and so the iPhone) level and steady, riding out tilted starts and shoves;
+- **get back up after a fall** (a quarter of the episodes start lying down, and falls do not end the episode);
 - **drive forward and backward** at a commanded speed (±0.8 m/s);
 - **turn left and right** at a commanded yaw rate (±2 rad/s). A two-wheeled robot can't move sideways, so "left/right" means turning.
 
@@ -37,10 +38,11 @@ uv run --extra isaacsim isaaclab train --rl_library rsl_rl --task Wlr01-Locomoti
 Logs go to `logs/rsl_rl/wlr01_balance_drive/`. Watch them with `uv run tensorboard --logdir logs/rsl_rl`.
 
 **Expected progress:**
-- `Episode_Termination/bad_orientation` falls toward 0 in the first ~100–300 iterations (it has learned to balance).
-- `Episode_Reward/track_lin_vel_xy_exp` approaches its weight (2.0) by about 1500 iterations.
-- `track_ang_vel_z_exp` approaches 1.0.
-- Mean episode length approaches 2000 steps (20 s).
+- Falls don't end episodes, so every episode lasts 20 s. Watch the rewards instead.
+- `Episode_Reward/fallen` should rise toward 0 (it is −2 × the share of time spent fallen). It can't reach 0, because a quarter of the episodes start fallen and getting up takes time.
+- `Episode_Reward/upright` and `base_height_exp` should rise.
+- `Episode_Reward/track_lin_vel_xy` should approach 2.0 and `track_ang_vel_z` should approach 1.0.
+- Getting up is the slowest skill. Expect it after a few thousand iterations; give it 5000 or more.
 
 **Using your own converted USD instead of the URDF:**
 ```bash
@@ -60,16 +62,47 @@ Then run the same commands; `--extra importers` is not needed. The body and join
 | Policy obs (250) | **last 10 steps (0.1 s)** of: gyro (3), gravity direction (3), command (3), leg positions − stance (4), leg speeds (4), wheel speeds (2), last action (6). Noise on every sensor; IMU delay 0–1 step. The history lets the policy feel grip and load |
 | Critic obs | current values without noise + true base linear velocity + base height + every link's randomized mass (asymmetric actor-critic) |
 | Commands | vx ∈ [−0.8, 0.8] m/s, wz ∈ [−2, 2] rad/s, vy = 0; 15 % of robots get "stand still"; resampled every 5–10 s |
-| Rewards | track vx/vy (exp, σ 0.25), track yaw rate (exp, σ 0.5), fall −10, flat body, height 0.157 m, low vertical/roll/pitch rates, legs near stance and left = right, wheels stay on the ground, quiet when commanded to stand, low torque/acceleration/action rate, joint limits |
-| Terminations | timeout, tilt > 52°, base below 0.07 m |
+| Rewards | see *Rewards* below |
+| Terminations | timeout only (falls don't end the episode) |
 | Randomization | see *Robustness* below |
 
 Files:
 - `src/wlr01/assets/wlr01.py`: articulation and actuator models, robot constants.
 - `src/wlr01/tasks/locomotion/config/robot/env_cfg.py`: scene, MDP and timing.
-- `src/wlr01/tasks/locomotion/mdp/rewards.py`: three custom rewards (`leg_symmetry_l2`, `stand_still_l2`, `wheel_lift`).
+- `src/wlr01/tasks/locomotion/mdp/rewards.py`: custom rewards: upright gate, height, phone stability, gated tracking.
+- `src/wlr01/tasks/locomotion/mdp/events.py`: `reset_fallen` (episodes that start lying down).
 - `src/wlr01/tasks/locomotion/mdp/observations.py`: privileged `body_mass` for the critic.
 - `.../agents/rsl_rl_ppo_cfg.py`: PPO ([512, 256, 128] ELU, obs normalization, init std 0.5, 5000 iterations).
+
+## Rewards
+
+The robot counts as **upright** while its body tilts less than about 34° from vertical. "Upright only" terms switch off while it's fallen. Otherwise a robot lying still would earn the stand-still tracking reward and be punished for every move it makes to get up.
+
+| Group | Terms (weight) | When |
+|---|---|---|
+| Follow the command | forward/back and sideways speed (2.0, σ 0.25 m/s); turn rate (1.0, σ 0.5 rad/s) | upright only |
+| Get up | uprightness (1.0); being fallen (−2.0) | always |
+| Exact height | sharp peak at 0.157 m (2.0, σ 2 cm); wide pull toward it (−50 × error²) | always |
+| Level, steady phone | body level (−8.0); roll/pitch rate (−0.3); vertical speed (−2.0); body acceleration (−0.02) | level: always; the rest upright only |
+| Posture | legs near the stance (−0.05); left = right (−2.0); wheels on the ground (−20); quiet when told to stand (−0.01) | upright only |
+| Smooth and safe | servo torque, servo acceleration, action changes, joint limits | always |
+
+The body is kept level with a strong weight, which is possible because the legs can move the wheels forward or back under the body, so it doesn't have to lean to speed up or brake. The leg-stance penalty is therefore kept small, leaving the legs free for that.
+
+## Fall recovery: what to expect
+
+- **Face-down and face-up falls** are the main target. The hips swing −45°…145° in the pitch plane and have 2.94 Nm, enough to lever the 0.8 kg body back over the wheels. This is still unproven until training shows it.
+- **Side falls** (20 % of the fallen starts) may be impossible: the legs have no sideways (hip-roll) joint. If `fallen` stops improving at about the side-fall share, set `side_share` to 0 in `EventCfg.reset_fallen` so it doesn't waste training on them.
+- **Real robot:**
+  - Every fall hits the phone and the deck. Fit a bumper or a rugged case before testing recovery.
+  - Getting up drives the servos near stall, so check their temperature.
+  - In the app, add a manual "allow get-up" switch. Until it's on, go limp when the tilt passes about 60°.
+- **Watch recovery in play** with stronger shoves:
+  ```bash
+  uv run isaaclab play --rl_library rsl_rl --task Wlr01-Locomotion-Robot --num_envs 16 --checkpoint latest \
+    physics=isaacsim_physx --viz kit env.events.reset_fallen.params.probability=0.8
+  ```
+  Play episodes last 10 s, so with probability 0.8 most robots start lying down every 10 s.
 
 ## Robustness (domain randomization)
 

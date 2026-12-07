@@ -5,7 +5,8 @@
 
 """WLR-01 balance-and-drive task (manager-based, flat ground).
 
-The policy keeps the two-wheeled legged robot upright at its nominal height and tracks a velocity command:
+The policy keeps the two-wheeled legged robot upright at exactly its nominal height (0.157 m) with the body (and
+so the phone) level and steady, gets back up after a fall, and tracks a velocity command:
 
 * forward / backward: ``lin_vel_x`` in the base frame [m/s]
 * left / right: ``ang_vel_z`` (yaw rate) [rad/s]. A two-wheeled robot cannot move sideways, so "left/right"
@@ -340,6 +341,17 @@ class EventCfg:
         mode="reset",
         params={"asset_cfg": ALL_JOINTS, "position_range": (-0.1, 0.1), "velocity_range": (0.0, 0.0)},
     )
+    reset_fallen = EventTerm(  # must stay after reset_base / reset_joints: it overwrites them for the fallen share
+        func=mdp.reset_fallen,
+        mode="reset",
+        params={
+            "probability": 0.25,  # a quarter of the episodes start lying down
+            "leg_cfg": LEGS,
+            "tilt_range": (1.2, 1.75),  # rad: face-down / face-up
+            "side_share": 0.2,  # of those, on its left / right side
+            "drop_height": 0.25,
+        },
+    )
 
     # -- interval: shoves (someone bumping the robot)
     push_robot = EventTerm(
@@ -360,24 +372,39 @@ class EventCfg:
 
 @configclass
 class RewardsCfg:
-    """Track the command, stay upright at the nominal height, move smoothly."""
+    """Get up, hold the exact height with a level, steady phone, track the command, move smoothly.
 
-    # -- task
-    track_lin_vel_xy_exp = RewTerm(
-        func=mdp.track_lin_vel_xy_exp, weight=2.0, params={"command_name": "base_velocity", "std": 0.25}
-    )
-    track_ang_vel_z_exp = RewTerm(
-        func=mdp.track_ang_vel_z_exp, weight=1.0, params={"command_name": "base_velocity", "std": 0.5}
-    )
-    terminated = RewTerm(func=mdp.terminated_penalty, weight=-10.0)  # one-off cost for falling
+    Terms marked (upright) are multiplied by the upright gate (tilt < ~34 deg) in ``mdp/rewards.py``.
+    """
 
-    # -- balance and posture
-    flat_orientation_l2 = RewTerm(func=mdp.flat_orientation_l2, weight=-2.0)
-    base_height_l2 = RewTerm(func=mdp.base_height_l2, weight=-150.0, params={"target_height": NOMINAL_BASE_HEIGHT})
-    lin_vel_z_l2 = RewTerm(func=mdp.lin_vel_z_l2, weight=-0.5)
-    ang_vel_xy_l2 = RewTerm(func=mdp.ang_vel_xy_l2, weight=-0.05)
-    leg_deviation_l1 = RewTerm(func=mdp.joint_deviation_l1, weight=-0.2, params={"asset_cfg": LEGS})
-    leg_symmetry_l2 = RewTerm(
+    # -- task (upright)
+    track_lin_vel_xy = RewTerm(
+        func=mdp.track_lin_vel_xy_upright_exp, weight=2.0, params={"command_name": "base_velocity", "std": 0.25}
+    )
+    track_ang_vel_z = RewTerm(
+        func=mdp.track_ang_vel_z_upright_exp, weight=1.0, params={"command_name": "base_velocity", "std": 0.5}
+    )
+
+    # -- getting up (always active: these pull a fallen robot back onto its wheels)
+    upright = RewTerm(func=mdp.upright, weight=1.0)
+    fallen = RewTerm(func=mdp.is_fallen, weight=-2.0)
+
+    # -- exact height: a sharp peak at 0.157 m (2 cm off -> 37 %) plus a wide L2 slope that also guides recovery
+    base_height_exp = RewTerm(
+        func=mdp.base_height_exp, weight=2.0, params={"target_height": NOMINAL_BASE_HEIGHT, "std": 0.02}
+    )
+    base_height_l2 = RewTerm(func=mdp.base_height_l2, weight=-50.0, params={"target_height": NOMINAL_BASE_HEIGHT})
+
+    # -- level, steady phone. The legs can shift the wheels under the body, so the body does not need to pitch to
+    #    accelerate; flat_orientation is always on (it also pulls a fallen robot upright)
+    flat_orientation_l2 = RewTerm(func=mdp.flat_orientation_l2, weight=-8.0)
+    base_ang_vel_xy = RewTerm(func=mdp.base_ang_vel_xy_l2, weight=-0.3)  # (upright) no nodding / rocking
+    base_lin_vel_z = RewTerm(func=mdp.base_lin_vel_z_l2, weight=-2.0)  # (upright) no bobbing
+    base_lin_acc = RewTerm(func=mdp.base_lin_acc_l1, weight=-0.02, params={"asset_cfg": BASE})  # (upright) no jolts
+
+    # -- posture (upright): legs free to move fore/aft for balance, but symmetric and near the stance on average
+    leg_deviation = RewTerm(func=mdp.leg_deviation_l1, weight=-0.05, params={"asset_cfg": LEGS})
+    leg_symmetry = RewTerm(
         func=mdp.leg_symmetry_l2,
         weight=-2.0,
         params={
@@ -385,14 +412,14 @@ class RewardsCfg:
             "right_cfg": SceneEntityCfg("robot", joint_names=LEG_JOINTS[2:4], preserve_order=True),
         },
     )
-    wheel_lift = RewTerm(
+    wheel_lift = RewTerm(  # (upright)
         func=mdp.wheel_lift, weight=-20.0, params={"wheel_radius": WHEEL_RADIUS, "asset_cfg": WHEEL_BODIES}
     )
-    stand_still = RewTerm(
+    stand_still = RewTerm(  # (upright)
         func=mdp.stand_still_l2, weight=-0.01, params={"command_name": "base_velocity", "asset_cfg": ALL_JOINTS}
     )
 
-    # -- smoothness and hardware limits
+    # -- smoothness and hardware limits (always)
     joint_torques_l2 = RewTerm(func=mdp.joint_torques_l2, weight=-1.0e-3, params={"asset_cfg": LEGS})
     joint_acc_l2 = RewTerm(func=mdp.joint_acc_l2, weight=-5.0e-7, params={"asset_cfg": LEGS})
     action_rate_l2 = RewTerm(func=mdp.action_rate_l2, weight=-0.02)
@@ -401,11 +428,9 @@ class RewardsCfg:
 
 @configclass
 class TerminationsCfg:
-    """Episode ends on timeout, on tipping over, or when the body sinks to the floor."""
+    """Only the timeout. Falling does NOT end the episode: the robot has to get back up and carry on."""
 
     time_out = DoneTerm(func=mdp.time_out, time_out=True)
-    bad_orientation = DoneTerm(func=mdp.bad_orientation, params={"limit_angle": 0.9})  # ~52 deg tilt
-    base_too_low = DoneTerm(func=mdp.root_height_below_minimum, params={"minimum_height": 0.07})
 
 
 ##
@@ -443,3 +468,4 @@ class LocomotionEnvCfg(ManagerBasedRLEnvCfg):
         super().play_mode()
         self.events.push_robot = None
         self.commands.base_velocity.resampling_time_range = (4.0, 4.0)
+        self.episode_length_s = 10.0  # more resets -> more fallen starts to watch
