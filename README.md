@@ -1,48 +1,60 @@
-# wlr01: WLR-01 balance-and-drive task for Isaac Lab
+# wlr01: WLR-01 locomotion + fall-recovery tasks for Isaac Lab
 
 Isaac Lab task package for **WLR-01 v5.1**. It's a 1.56 kg two-wheeled legged robot:
 - ST3215 hip and knee servos;
 - GM5208 wheels on SimpleFOC;
 - an iPhone 15 Pro as the head and computer.
 
-One PPO policy learns to:
-- **stand and balance by itself** at exactly 0.157 m, with the body (and so the iPhone) level and steady, riding out tilted starts and shoves;
-- **get back up after a fall** (a quarter of the episodes start lying down, and falls do not end the episode);
-- **drive forward and backward** at a commanded speed (±0.8 m/s);
-- **turn left and right** at a commanded yaw rate (±2 rad/s). A two-wheeled robot can't move sideways, so "left/right" means turning.
+**Two policies**, trained separately, switched on the phone by a small supervisor:
 
-Registered task: `Wlr01-Locomotion-Robot` (manager-based, RSL-RL PPO, flat ground).
+| Task | Policy learns to | Episode ends on |
+|---|---|---|
+| `Wlr01-Locomotion-Robot` | stand and balance at exactly 0.157 m with the body (and the iPhone) level and steady; drive forward/backward (±0.8 m/s); turn left/right (±2 rad/s); ride out shoves | a fall (tilt > 50°), body on the ground, 20 s |
+| `Wlr01-Recovery-Robot` | get back onto the wheels from lying face-down/up, on a side or mid-fall, and finish in the stance, at rest, ready to hand back | 8 s only (it must get up from anything) |
+
+`Wlr01-Supervisor-Play` is not a training task: it's the world for `scripts/supervisor_play.py`, which runs both policies under the supervisor and shoves the robots over.
+
+**Why two policies:** locomotion wants small, smooth, level motion and is safest when falling is catastrophic for it (episode over). Getting up needs violent full-range leg swings near stall torque and lots of exploration. One network has to settle on a single exploration noise for both, and with falls being "cheap" it learns to be careless. Separately, each trains faster, can be debugged on its own, and locomotion can go on the real robot first. Recovery waits behind an "allow get-up" switch.
 
 ## Quick start (on beast24)
 
 ```bash
 cd ~/wlr01/wlr01
 uv sync --extra importers               # the URDF importer is needed to spawn the robot from the URDF
-uv run pytest -m kitless                # URDF / constants check (no simulator)
+uv run pytest -m kitless                # URDF / interface / supervisor checks (no simulator)
 
-# 1. look at it: 16 robots, zero action. They hold the stance and tip over. The URDF, masses and contacts are fine if
+# 0. look at it: 16 robots, zero action. They hold the stance and tip over. The URDF, masses and contacts are fine if
 #    they stand on both wheels, at about 0.16 m, before falling. (--viz newton_gl opens a window; use --viz viser
 #    for a browser view over SSH, or --viz kit with --extra isaacsim)
 uv run --extra importers isaaclab zero_agent --task Wlr01-Locomotion-Robot --num_envs 16 --viz newton_gl
+uv run --extra importers isaaclab zero_agent --task Wlr01-Recovery-Robot --num_envs 16 --viz newton_gl  # start states
 
-# 2. train (Newton MJWarp, 4096 envs; headless unless you add --viz)
+# 1. train the two policies (independent; run them one after the other, or at the same time on two GPUs)
 uv run --extra importers isaaclab train --rl_library rsl_rl --task Wlr01-Locomotion-Robot
+uv run --extra importers isaaclab train --rl_library rsl_rl --task Wlr01-Recovery-Robot
 
-# 3. watch the result
+# 2. watch each one (play also exports <run>/exported/policy.onnx and policy.pt)
 uv run --extra importers isaaclab play --rl_library rsl_rl --task Wlr01-Locomotion-Robot --checkpoint latest --viz newton_gl
+uv run --extra importers isaaclab play --rl_library rsl_rl --task Wlr01-Recovery-Robot --checkpoint latest --viz newton_gl
 
-# same task on Isaac Sim PhysX instead of Newton (cross-check before going to hardware)
-uv run --extra isaacsim isaaclab train --rl_library rsl_rl --task Wlr01-Locomotion-Robot physics=isaacsim_physx
+# 3. both together under the supervisor (uses the newest exported/policy.pt of each experiment: run step 2 first)
+uv run --extra importers python scripts/supervisor_play.py --viz newton_gl
+uv run --extra importers python scripts/supervisor_play.py --no_get_up --viz newton_gl   # locomotion only, falls -> LIMP
+
+# cross-check on Isaac Sim PhysX before hardware: add  --extra isaacsim ... physics=isaacsim_physx
 ```
 
-Logs go to `logs/rsl_rl/wlr01_balance_drive/`. Watch them with `uv run tensorboard --logdir logs/rsl_rl`.
+Logs: `logs/rsl_rl/wlr01_locomotion/` and `logs/rsl_rl/wlr01_recovery/` (`uv run tensorboard --logdir logs/rsl_rl`). Runs from before the split are in `logs/rsl_rl/wlr01_balance_drive/`.
 
-**Expected progress:**
-- Falls don't end episodes, so every episode lasts 20 s. Watch the rewards instead.
-- `Episode_Reward/fallen` should rise toward 0 (it is −2 × the share of time spent fallen). It can't reach 0, because a quarter of the episodes start fallen and getting up takes time.
-- `Episode_Reward/upright` and `base_height_exp` should rise.
-- `Episode_Reward/track_lin_vel_xy` should approach 2.0 and `track_ang_vel_z` should approach 1.0.
-- Getting up is the slowest skill. Expect it after a few thousand iterations; give it 5000 or more.
+**Expected progress, locomotion:**
+- `Metrics/success_rate` (share of episodes that reach 20 s without falling) should climb toward 1.0, and the episode length toward 2000 steps.
+- `Episode_Reward/track_lin_vel_xy` should approach 2.0 and `track_ang_vel_z` should approach 1.0; `base_height_exp` should approach 2.0.
+- The observation and network shapes are the same as the earlier combined policy, so you can fine-tune from it: `--checkpoint logs/rsl_rl/wlr01_balance_drive/<run>/model_<N>.pt`.
+
+**Expected progress, recovery:**
+- `Episode_Reward/upright` rises first (it learns to roll back over), then `upright_height`, then `handover_ready`.
+- `handover_ready` is the success measure: 3.0 × the share of the 8 s it spends ready to hand over. A robot that gets up in 2 s and then holds scores about 2.2. Side falls (15 % of starts) may never get there; see below.
+- Expect first get-ups after ~500–1500 iterations; run the full 4000.
 
 **Using your own converted USD instead of the URDF:**
 ```bash
@@ -50,63 +62,96 @@ export WLR01_USD=~/custom_robot_ws/src/wlr01_description/urdf/wlr01_isaac/wlr01_
 ```
 Then run the same commands; `--extra importers` is not needed. The body and joint names must be the URDF ones.
 
-## What the task does
+## The shared interface (`src/wlr01/interface.py`)
+
+Both policies use the **same 250 inputs and 6 outputs**, so the phone runs one input pipeline and only changes which network it calls.
+
+| Part | Setting |
+|---|---|
+| Inputs (250) | last **10 steps** (0.1 s) of: gyro (3), gravity direction (3), command (3), leg positions − stance (4), leg speeds (4), wheel speeds (2), last sent targets (6). Laid out term by term, oldest to newest inside each term: 30, 30, 30, 40, 40, 20, 60 |
+| "last sent targets" | legs (target − stance) / 0.25 rad, wheels / 15 rad/s, the same units for both policies |
+| Outputs (6) | `[L hip, L knee, R hip, R knee]` offsets from the stance × **0.25 rad (locomotion) / 0.75 rad (recovery)**, then `[L wheel, R wheel]` × 15 rad/s |
+| Clipping | leg targets to the soft joint limits (hip −0.70…2.45, knee 0.06…2.38 rad), wheels ±30 rad/s; in simulation and on the robot |
+| Command | the user's command in locomotion; always 0 for recovery |
+| History reset | back-fill all 10 slots with the first frame and set the last targets to 0 at start-up **and whenever the active policy changes**: that is how every training episode starts |
+
+## The supervisor (`src/wlr01/supervisor.py`)
+
+Plain Python, deterministic, unit-tested (`tests/test_supervisor.py`), meant to be ported 1:1 to the app. It runs every control step before the policy.
+
+| From → to | When |
+|---|---|
+| LOCOMOTION → RECOVERY | tilt > 50° for 0.3 s (a stumble it catches doesn't count) |
+| LOCOMOTION → LIMP | the same, but get-up is off or 3 attempts in a row failed (`needs_help`) |
+| RECOVERY → LOCOMOTION | *ready* for 0.5 s: tilt < 15°, height (from the leg angles) within 2 cm of 0.157 m, gyro < 0.5 rad/s, every leg joint within 0.3 rad of the stance |
+| RECOVERY → LIMP | not ready after 8 s (the recovery episode length); retried after 2 s in LIMP, up to 3 attempts |
+| LIMP → LOCOMOTION | ready for 0.5 s (someone stood it up, or it is upright at start-up) |
+| any → FAULT (latched) | NaN or stale (> 50 ms) sensor data, a gravity vector that isn't unit length, or a NaN policy output |
+
+- LIMP and FAULT: servos torque-off, wheels commanded to 0. FAULT stays until the app calls `reset()`.
+- After entering LOCOMOTION the drive command is held at 0 for 1 s, then ramped in over 0.5 s.
+- The 50°/15° gap and the hold timers give hysteresis, so the policies can't flicker.
+- The recovery task's success reward (`handover_ready`) uses exactly the supervisor's *ready* numbers, and the locomotion task's fall termination uses its 50°. Both read `SupervisorCfg`, so they can't drift apart.
+- Hand-overs are trained on both sides: locomotion starts tilted up to 17°, moving, with legs up to 0.15 rad off (recovery's finish), and recovery starts 25 % mid-fall (locomotion's hand-over) and 10 % nearly upright (a false alarm).
+
+**`scripts/supervisor_play.py`** is a dress rehearsal of the app. It builds the inputs with `interface.py`, runs `Supervisor` per robot and converts outputs to targets like the robot will:
+- It first checks its own input pipeline against the environment's observations for 100 steps and stops if any term differs (catches layout or unit mistakes before deployment).
+- Then it runs 16 robots with hard shoves every 4–8 s and 30 % fallen starts, and prints every 5 s: robots per mode, falls, successful get-ups and their mean time, timeouts, robots that need help, faults.
+- Options: `--locomotion/--recovery <policy.pt or run folder>`, `--no_get_up`, `--noise` (training sensor noise), `--history_on_switch keep` (to compare with not resetting the history), `--max_steps`, `--video`.
+
+## Locomotion task
 
 | Part | Setting |
 |---|---|
 | Robot | `src/wlr01/assets/data/robots/wlr01/urdf/wlr01_isaac.urdf` (copy of `wlr01_description`, 7 bodies after fixed-joint merge, collisions = boxes + wheel cylinders r 0.042) |
-| Start pose | base_link at 0.157 m (+5 mm), hips 0.8278 rad, knees 1.6556 rad (wheel under the hip) |
+| Start state | base_link at 0.157 m (+5 mm), stance ±0.15 rad, pitch ±0.3 rad, roll ±0.1 rad, moving |
 | Rates | physics 500 Hz (dt 2 ms), policy 100 Hz (decimation 5), episodes 20 s |
 | Physics | Newton MJWarp by default; `physics=isaacsim_physx` / `ovphysx` presets |
-| Actions (6) | `[L hip, L knee, R hip, R knee]` position offsets from the stance × 0.25 rad, then `[L wheel, R wheel]` velocity targets × 15 rad/s |
-| Policy obs (250) | **last 10 steps (0.1 s)** of: gyro (3), gravity direction (3), command (3), leg positions − stance (4), leg speeds (4), wheel speeds (2), last action (6). Noise on every sensor; IMU delay 0–1 step. The history lets the policy feel grip and load |
 | Critic obs | current values without noise + true base linear velocity + base height + every link's randomized mass (asymmetric actor-critic) |
 | Commands | vx ∈ [−0.8, 0.8] m/s, wz ∈ [−2, 2] rad/s, vy = 0; 15 % of robots get "stand still"; resampled every 5–10 s |
-| Rewards | see *Rewards* below |
-| Terminations | timeout only (falls don't end the episode) |
-| Randomization | see *Robustness* below |
-
-Files:
-- `src/wlr01/assets/wlr01.py`: articulation and actuator models, robot constants.
-- `src/wlr01/tasks/locomotion/config/robot/env_cfg.py`: scene, MDP and timing.
-- `src/wlr01/tasks/locomotion/mdp/rewards.py`: custom rewards: upright gate, height, phone stability, gated tracking.
-- `src/wlr01/tasks/locomotion/mdp/events.py`: `reset_fallen` (episodes that start lying down).
-- `src/wlr01/tasks/locomotion/mdp/observations.py`: privileged `body_mass` for the critic.
-- `.../agents/rsl_rl_ppo_cfg.py`: PPO ([512, 256, 128] ELU, obs normalization, init std 0.5, 5000 iterations).
-
-## Rewards
-
-The robot counts as **upright** while its body tilts less than about 34° from vertical. "Upright only" terms switch off while it's fallen. Otherwise a robot lying still would earn the stand-still tracking reward and be punished for every move it makes to get up.
+| Terminations | timeout; tilt > 50°; base below 0.07 m; simulation blow-up |
 
 | Group | Terms (weight) | When |
 |---|---|---|
-| Follow the command | forward/back and sideways speed (2.0, σ 0.25 m/s); turn rate (1.0, σ 0.5 rad/s) | upright only |
-| Get up | uprightness (1.0); being fallen (−2.0) | always |
+| Follow the command | forward/back and sideways speed (2.0, σ 0.25 m/s); turn rate (1.0, σ 0.5 rad/s) | tilt < 34° |
+| Don't fall | one-off −10 when the episode ends early (on top of losing the rest of the episode) | on a fall |
 | Exact height | sharp peak at 0.157 m (2.0, σ 2 cm); wide pull toward it (−50 × error²) | always |
-| Level, steady phone | body level (−8.0); roll/pitch rate (−0.3); vertical speed (−2.0); body acceleration (−0.02) | level: always; the rest upright only |
-| Posture | legs near the stance (−0.05); left = right (−2.0); wheels on the ground (−20); quiet when told to stand (−0.01) | upright only |
+| Level, steady phone | body level (−8.0); roll/pitch rate (−0.3); vertical speed (−2.0); body acceleration (−0.02) | level: always; the rest < 34° |
+| Posture | legs near the stance (−0.05); left = right (−2.0); wheels on the ground (−20); quiet when told to stand (−0.01) | < 34° |
 | Smooth and safe | servo torque, servo acceleration, action changes, joint limits | always |
 
-The body is kept level with a strong weight, which is possible because the legs can move the wheels forward or back under the body, so it doesn't have to lean to speed up or brake. The leg-stance penalty is therefore kept small, leaving the legs free for that.
+The body is kept level with a strong weight. That works because the legs can move the wheels forward or back under the body, so it doesn't have to lean to speed up or brake. The leg-stance penalty is kept small, leaving the legs free for that.
 
-## Fall recovery: what to expect
+## Recovery task
 
-- **Face-down and face-up falls** are the main target. The hips swing −45°…145° in the pitch plane and have 2.94 Nm, enough to lever the 0.8 kg body back over the wheels. This is still unproven until training shows it.
-- **Side falls** (20 % of the fallen starts) may be impossible: the legs have no sideways (hip-roll) joint. If `fallen` stops improving at about the side-fall share, set `side_share` to 0 in `EventCfg.reset_fallen` so it doesn't waste training on them.
+| Part | Setting |
+|---|---|
+| Start states (`mdp.reset_recovery_start`) | 50 % lying face-down/up (tilt 69–100°), 15 % on a side, both dropped from 0.25 m with legs in the stance (40 %) or anywhere in range; 25 % mid-fall (wheels on the ground, tilt 29–63°, rotating 0.3–2.5 rad/s into the fall); 10 % nearly upright (< 14°) |
+| Command | always 0 (same input as locomotion) |
+| Leg action scale | 0.75 rad (full joint range); the "last sent targets" input stays in 0.25 rad units |
+| Episodes | 8 s, ends only on timeout or a simulation blow-up |
+| Randomization | identical to locomotion; shoves milder (≤ 0.4 m/s, 1 rad/s) but every 2–5 s, so it also learns to get up again |
+| PPO | same network; init std 0.8 (more exploration), entropy 0.01, γ 0.995, 4000 iterations |
+
+| Group | Terms (weight) |
+|---|---|
+| Get up | uprightness (2.0); height × uprightness (2.0, σ 3 cm), so lifting a lying body pays nothing; body level (−1.0) |
+| Finish like locomotion expects | legs in the stance (1.0, σ 0.35 rad); come to rest (1.0); left = right (−0.5); both wheels down (−10) |
+| Success | `handover_ready` (3.0): the supervisor's ready test, every step it holds |
+| Protect the phone | body falling faster than 0.5 m/s (−2 × excess²), after the first 0.5 s (the reset drop) |
+| Protect the servos | torque (−1e−3), torque asked beyond what the servo can give (−5e−3), acceleration, action changes, joint limits, wheel speed |
+
+**What to expect:**
+- **Face-down and face-up** are the main target: the hips swing −45°…145° in the pitch plane with 2.94 Nm, enough in principle to lever the 0.8 kg body back over the wheels. Unproven until training shows it.
+- **Side falls** may be impossible (no hip-roll joint). If `handover_ready` plateaus at about 85 % of what front/back starts reach, drop `side` from `mode_weights` in `config/recovery/env_cfg.py` (`RecoveryEventCfg`) so training isn't wasted on them; the supervisor's timeout and LIMP handle a side fall on the real robot.
 - **Real robot:**
-  - Every fall hits the phone and the deck. Fit a bumper or a rugged case before testing recovery.
-  - Getting up drives the servos near stall, so check their temperature.
-  - In the app, add a manual "allow get-up" switch. Until it's on, go limp when the tilt passes about 60°.
-- **Watch recovery in play** with stronger shoves:
-  ```bash
-  uv run isaaclab play --rl_library rsl_rl --task Wlr01-Locomotion-Robot --num_envs 16 --checkpoint latest \
-    physics=isaacsim_physx --viz kit env.events.reset_fallen.params.probability=0.8
-  ```
-  Play episodes last 10 s, so with probability 0.8 most robots start lying down every 10 s.
+  - every fall hits the phone and the deck: fit a bumper or a rugged case before testing recovery;
+  - getting up drives the servos near stall: check their temperature;
+  - ship locomotion first with `allow_get_up=False`; turn get-up on only after bench tests.
 
-## Robustness (domain randomization)
+## Robustness (domain randomization, both tasks)
 
-Every robot gets its own floor and build at startup (4096 different ones). The ranges are at the top of `env_cfg.py`:
+Every robot gets its own floor and build at startup (4096 different ones). The ranges are at the top of `config/robot/env_cfg.py`:
 
 | What | Range | Real-world reason |
 |---|---|---|
@@ -118,8 +163,7 @@ Every robot gets its own floor and build at startup (4096 different ones). The r
 | Servo gearbox friction / armature | ×0.5–2.0 / ×0.7–1.3 | wear, temperature |
 | Wheel damping / bearing friction | ×0.6–1.5 / ×0.5–3.0 | SimpleFOC tuning, cogging |
 | Actuator delay | 2–8 ms | bus + USB latency |
-| Shoves | every 4–8 s, up to 0.6 m/s forward, 0.3 sideways, 0.6 rad/s pitch, 1 rad/s yaw | bumps, kicks |
-| Start state | pitch ±0.2 rad, moving, joint offsets ±0.1 rad | put down crooked |
+| Shoves (locomotion) | every 4–8 s, up to 0.6 m/s forward, 0.3 sideways, 0.6 rad/s pitch, 1 rad/s yaw | bumps, kicks |
 
 Friction is combined as max(tyre, ground) on every backend. Newton/MuJoCo always does this, and PhysX is set to "max". The ground sits at 0.3, so the randomized tyre value is the real grip.
 
@@ -131,8 +175,9 @@ uv run isaaclab play --rl_library rsl_rl --task Wlr01-Locomotion-Robot --num_env
   env.events.physics_material.params.dynamic_friction_range="[0.3,0.3]" \
   env.events.base_mass.params.mass_distribution_params="[1.3,1.3]"
 ```
+The same overrides work for `Wlr01-Recovery-Robot` and for `scripts/supervisor_play.py`.
 
-**If training stalls** (robots never stop falling): narrow the ranges first, for example friction (0.5, 1.2) and body mass (0.9, 1.15). Train, then widen them again and continue with `--checkpoint <that run's model>`. The network shape doesn't change, so the checkpoint loads.
+**If training stalls:** narrow the ranges first, for example friction (0.5, 1.2) and body mass (0.9, 1.15). Train, then widen them again and continue with `--checkpoint <that run's model>`. The network shape doesn't change, so the checkpoint loads.
 
 ## Actuator models: estimates to replace before sim-to-real [I]
 
@@ -142,39 +187,53 @@ uv run isaaclab play --rl_library rsl_rl --task Wlr01-Locomotion-Robot --num_env
 | wheels (GM5208 + SimpleFOC) | `DCMotorCfg` (velocity PD) | Kd 0.03 Nm s/rad, 0.15 Nm saturation, 30 rad/s no-load | SimpleFOC `find_kv_rating` and phase resistance → torque constant and stall torque; wheel velocity step response → Kd |
 
 After you measure:
-1. Update the constants in `src/wlr01/assets/wlr01.py`.
+1. Update the constants in `src/wlr01/robot_constants.py` (gains in `src/wlr01/assets/wlr01.py`).
 2. Update `WHEEL_EFFORT/WHEEL_VEL` in `cad/build/make_urdf_v5.py` and regenerate the URDF.
 3. Copy the new URDF here.
-4. Retrain.
+4. Retrain both policies.
 
 ## Deploying to the real robot (outline)
 
-- `play` exports the trained policy next to the checkpoint (`exported/policy.onnx` and `policy.pt`). It runs on the iPhone through Core ML / ONNX Runtime at 100 Hz.
-- **Inputs** (keep a rolling buffer of the last 10 steps; Isaac Lab flattens history per term, oldest first, then concatenates the terms in the order listed):
-  - Phone gyro and gravity, rotated from the Core Motion device frame into base_link:
-    - device x → +Z (robot up);
-    - device y → −Y (robot right);
-    - device z → +X (robot forward).
-  - Servo positions minus the stance.
-  - Servo and wheel speeds.
-  - The command.
-  - The previous action.
-- **Outputs:**
-  - Servo position targets = stance + 0.25 × action[0:4]. Convert to counts with `hardware_mapping.yaml` (651.9 counts/rad around 2048).
-  - Wheel velocity targets = 15 × action[4:6] rad/s, sent to SimpleFOC.
+- `play` exports each policy next to its checkpoint (`exported/policy.onnx` and `policy.pt`, input normalization included). Both run on the iPhone through Core ML / ONNX Runtime at 100 Hz; load both at start-up.
+- Port `interface.py` (input frame, 10-step history, action → targets) and `supervisor.py` (switching) to the app. `scripts/supervisor_play.py` shows the whole loop in ~40 lines.
+- Every 10 ms:
+  1. Read the IMU and joint states. Rotate the Core Motion vectors from the device frame into base_link: device x → +Z (up), device y → −Y (right), device z → +X (forward); normalize gravity.
+  2. `supervisor.update(dt, gravity, gyro, leg_pos, sensor_age)`. If `changed`: reset the history and set the last targets to 0.
+  3. Command = user command × `supervisor.command_scale` (always 0 in recovery).
+  4. Push the frame; if the mode is LOCOMOTION or RECOVERY run that policy on the 250 inputs.
+  5. Targets with that policy's leg scale (`supervisor.leg_scale`), clipped. A NaN output → `report_fault`. LIMP/FAULT → servos torque-off, wheels 0.
+  6. Servo counts with `hardware_mapping.yaml` (651.9 counts/rad around 2048); wheel rad/s to SimpleFOC. Keep the sent targets (in reference units) for the next frame.
 - Use the same joint order everywhere: L hip, L knee, R hip, R knee, L wheel, R wheel.
+- Before trusting an exported file: run one recorded `play` input through onnxruntime and compare to the PyTorch output (normalization baked in).
+- Not covered yet: detecting that the robot was picked up (wheels in the air). Until then, hold the app's stop button when you lift it.
 
 ## Tuning notes
 
-- **It doesn't learn to balance:**
-  - Check the zero-agent run first: both tyres should touch the ground and the base should sit at about 0.16 m.
-  - Then try `physics=isaacsim_physx`.
-  - If the wheels slip, raise the friction range.
-- **It balances but won't drive:**
-  - Narrow `lin_vel_x` to ±0.5 for the first run, or lower `base_height_l2` to −50.
-  - Then continue from that run with `--checkpoint latest` and the full range.
+- **Locomotion doesn't learn to balance:**
+  - check the zero-agent run first: both tyres should touch the ground and the base should sit at about 0.16 m;
+  - then try `physics=isaacsim_physx`;
+  - if the wheels slip, raise the friction range.
+- **It balances but won't drive:** narrow `lin_vel_x` to ±0.5 for the first run, then continue from that run with `--checkpoint latest` and the full range.
 - **It jitters when standing:** raise `action_rate_l2` (−0.05) and `stand_still` (−0.05).
+- **Recovery flails without ever getting up:** raise `upright` to 3.0 first, then try `RECOVERY_LEG_SCALE` 1.0 (`interface.py`; it changes the deployed scale too).
+- **Recovery gets up but never counts as ready:** look at which ready condition fails in play (tilt, height, spin, legs). Loosen it in `SupervisorCfg`: the reward and the supervisor follow together.
+- **Hand-over drops it:** run `supervisor_play.py`. If robots fall right after RECOVERY → LOCOMOTION, widen the locomotion start state (pitch, leg offsets) or tighten `ready_*`.
 - **Sim-to-real gap on the wheels:** the 0.15 Nm limit is the critical number. Measure it before trusting a policy on hardware.
+
+## Files
+
+| File | What |
+|---|---|
+| `src/wlr01/robot_constants.py` | joint names, stance, geometry, limits, actuator limits (pure Python) |
+| `src/wlr01/interface.py` | the shared policy I/O contract and helpers (pure Python, port to the app) |
+| `src/wlr01/supervisor.py` | the policy switch (pure Python, port to the app) |
+| `src/wlr01/assets/wlr01.py` | articulation and actuator models |
+| `src/wlr01/tasks/locomotion/config/robot/` | `Wlr01-Locomotion-Robot`: scene, MDP, timing, randomization; PPO in `agents/` |
+| `src/wlr01/tasks/locomotion/config/recovery/` | `Wlr01-Recovery-Robot`: start states, rewards, terminations; PPO in `agents/` |
+| `src/wlr01/tasks/locomotion/config/supervisor/` | `Wlr01-Supervisor-Play` world |
+| `src/wlr01/tasks/locomotion/mdp/` | custom rewards, `reset_recovery_start`, `last_action_ref`, `body_mass`, `invalid_state` |
+| `scripts/supervisor_play.py` | both policies + supervisor in simulation |
+| `tests/` | URDF vs constants, registrations, interface + supervisor (all kit-less) |
 
 ## Installation
 

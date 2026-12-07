@@ -3,12 +3,16 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Custom reward terms for the WLR-01 balance, drive and fall-recovery task.
+"""Custom reward terms for the WLR-01 locomotion and recovery tasks.
 
-Falls do not end the episode, so the robot must learn to get back up. Terms that only make sense while standing
-(command tracking, "stand quietly", smoothness of the body, keeping the wheels down) are multiplied by an
-*upright gate*: 1 while the body is tilted less than ``max_tilt`` from vertical, 0 otherwise. Without the gate a
-robot lying still would collect the "stand still" tracking reward and be punished for every move it makes to get up.
+Locomotion: falls end the episode, so most terms only ever see an upright robot. Terms that only make sense while
+standing are still multiplied by an *upright gate* (1 while the body is tilted less than ``max_tilt`` from
+vertical, else 0), so that the short stretch between the gate angle and the termination angle pays no tracking
+reward.
+
+Recovery: the robot starts fallen and the episode never ends early. Dense terms pull it upright and up to the
+stance height; :func:`handover_ready` pays the exact condition under which the supervisor hands control back to
+the locomotion policy.
 """
 
 from __future__ import annotations
@@ -76,9 +80,7 @@ def leg_symmetry_l2(
     return diff * upright_mask(env, max_tilt)
 
 
-def leg_deviation_l1(
-    env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, max_tilt: float = UPRIGHT_TILT
-) -> torch.Tensor:
+def leg_deviation_l1(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, max_tilt: float = UPRIGHT_TILT) -> torch.Tensor:
     """|q - q_nominal| of the selected joints, while upright only."""
     asset: Articulation = env.scene[asset_cfg.name]
     ids = asset_cfg.joint_ids
@@ -135,9 +137,7 @@ def base_ang_vel_xy_l2(
     return torch.sum(torch.square(w), dim=1) * upright_mask(env, max_tilt, asset_cfg.name)
 
 
-def base_lin_acc_l1(
-    env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, max_tilt: float = UPRIGHT_TILT
-) -> torch.Tensor:
+def base_lin_acc_l1(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, max_tilt: float = UPRIGHT_TILT) -> torch.Tensor:
     """Norm of the body's linear acceleration [m/s^2]: smooth starts and stops, no jolts to the phone."""
     asset: Articulation = env.scene[asset_cfg.name]
     acc = torch.linalg.norm(asset.data.body_lin_acc_w.torch[:, asset_cfg.body_ids, :], dim=-1).sum(dim=1)
@@ -176,3 +176,89 @@ def wheel_lift(
     axle_z = asset.data.body_pos_w.torch[:, asset_cfg.body_ids, 2] - env.scene.env_origins[:, 2:3]
     lift = torch.sum(torch.clamp(axle_z - wheel_radius - deadband, min=0.0), dim=1)
     return lift * upright_mask(env, max_tilt, asset_cfg.name)
+
+
+"""
+Recovery (getting up and handing over).
+"""
+
+
+def _base_height(env: ManagerBasedRLEnv, asset: Articulation) -> torch.Tensor:
+    return asset.data.root_pos_w.torch[:, 2] - env.scene.env_origins[:, 2]
+
+
+def upright_height_exp(
+    env: ManagerBasedRLEnv, target_height: float, std: float, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
+) -> torch.Tensor:
+    """Height reward times smooth uprightness: only standing tall *on the wheels* pays, not lifting a lying body."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    err = _base_height(env, asset) - target_height
+    return torch.exp(-torch.square(err) / std**2) * upright(env, asset_cfg)
+
+
+def stance_pose_exp(
+    env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, std: float, max_tilt: float = UPRIGHT_TILT
+) -> torch.Tensor:
+    """exp(-|q - q_nominal|^2 / std^2) of the legs while upright: finish in the stance the locomotion policy expects."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    ids = asset_cfg.joint_ids
+    dev = asset.data.joint_pos.torch[:, ids] - asset.data.default_joint_pos.torch[:, ids]
+    return torch.exp(-torch.sum(torch.square(dev), dim=1) / std**2) * upright_mask(env, max_tilt, asset_cfg.name)
+
+
+def still_upright_exp(
+    env: ManagerBasedRLEnv,
+    ang_vel_std: float,
+    lin_vel_std: float,
+    max_tilt: float = UPRIGHT_TILT,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """Come to rest once upright: exp(-|w|^2 / s_w^2 - |v_xy|^2 / s_v^2), gated by the upright mask."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    w2 = torch.sum(torch.square(asset.data.root_ang_vel_b.torch), dim=1)
+    v2 = torch.sum(torch.square(asset.data.root_lin_vel_b.torch[:, :2]), dim=1)
+    still = torch.exp(-w2 / ang_vel_std**2 - v2 / lin_vel_std**2)
+    return still * upright_mask(env, max_tilt, asset_cfg.name)
+
+
+def handover_ready(
+    env: ManagerBasedRLEnv,
+    leg_cfg: SceneEntityCfg,
+    max_tilt: float,
+    target_height: float,
+    height_tol: float,
+    max_ang_vel: float,
+    max_leg_dev: float,
+) -> torch.Tensor:
+    """1.0 while the robot meets the supervisor's *ready* test (see ``wlr01.supervisor.SupervisorCfg``), else 0.
+
+    Ready = tilt < ``max_tilt``, base height within ``height_tol`` of ``target_height``, body angular speed below
+    ``max_ang_vel`` and every leg joint within ``max_leg_dev`` of the stance. The supervisor switches back to
+    locomotion after this holds for 0.5 s, so paying it every step also teaches the robot to *stay* ready.
+    """
+    asset: Articulation = env.scene[leg_cfg.name]
+    ids = leg_cfg.joint_ids
+    leg_dev = (asset.data.joint_pos.torch[:, ids] - asset.data.default_joint_pos.torch[:, ids]).abs().amax(dim=1)
+    ready = (
+        (upright_mask(env, max_tilt, leg_cfg.name) > 0.5)
+        & ((_base_height(env, asset) - target_height).abs() < height_tol)
+        & (torch.linalg.norm(asset.data.root_ang_vel_b.torch, dim=1) < max_ang_vel)
+        & (leg_dev < max_leg_dev)
+    )
+    return ready.float()
+
+
+def body_slam_l2(
+    env: ManagerBasedRLEnv,
+    speed_limit: float,
+    grace_s: float = 0.5,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """Downward body speed above ``speed_limit`` [m/s], squared: protect the phone from being slammed down.
+
+    Off for the first ``grace_s`` of an episode, where robots dropped by the reset are still landing.
+    """
+    asset: Articulation = env.scene[asset_cfg.name]
+    vz = asset.data.root_lin_vel_w.torch[:, 2]
+    active = (env.episode_length_buf.float() * env.step_dt > grace_s).float()
+    return torch.square(torch.clamp(-vz - speed_limit, min=0.0)) * active

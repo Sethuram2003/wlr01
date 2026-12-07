@@ -3,10 +3,10 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""WLR-01 balance-and-drive task (manager-based, flat ground).
+"""WLR-01 locomotion task (manager-based, flat ground): ``Wlr01-Locomotion-Robot``.
 
 The policy keeps the two-wheeled legged robot upright at exactly its nominal height (0.157 m) with the body (and
-so the phone) level and steady, gets back up after a fall, and tracks a velocity command:
+so the phone) level and steady, and tracks a velocity command:
 
 * forward / backward: ``lin_vel_x`` in the base frame [m/s]
 * left / right: ``ang_vel_z`` (yaw rate) [rad/s]. A two-wheeled robot cannot move sideways, so "left/right"
@@ -14,20 +14,22 @@ so the phone) level and steady, gets back up after a fall, and tracks a velocity
   therefore also punishes sideways sliding.
 * stand: a share of the environments gets a zero command and must balance in place.
 
+A fall (tilt > 50 deg, the supervisor's hand-over angle) **ends the episode**, so the policy learns to avoid falling
+at almost any cost. Getting back up is a separate policy (``Wlr01-Recovery-Robot``, ``config/recovery``); the
+phone-side supervisor (``wlr01/supervisor.py``) switches between the two.
+
 Policy inputs are only what the real robot has: the phone IMU (angular velocity, gravity direction), the four
-servo positions and speeds, the two wheel-encoder speeds, the command and the last action. The critic also sees
-the true base linear velocity and height (privileged, simulation only).
+servo positions and speeds, the two wheel-encoder speeds, the command and the last sent targets. The critic also
+sees the true base linear velocity, height and body masses (privileged, simulation only). The input/output contract
+(250 inputs, 6 outputs) is shared with the recovery policy and documented in ``wlr01/interface.py``.
 
 Actions at 100 Hz (physics 500 Hz, decimation 5), in the firmware joint order:
 ``[left hip, left knee, right hip, right knee]`` position offsets from the nominal stance (scale 0.25 rad), then
-``[left wheel, right wheel]`` velocity targets (scale 15 rad/s).
+``[left wheel, right wheel]`` velocity targets (scale 15 rad/s). Targets are clipped to the soft joint limits and
++-30 rad/s, in simulation and on the robot.
 """
 
 import math
-
-from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg, NewtonCollisionPipelineCfg, NewtonShapeCfg
-from isaaclab_ov.physics import OvPhysxCfg
-from isaaclab_physx.physics import PhysxCfg
 
 import isaaclab.sim as sim_utils
 from isaaclab.assets import ArticulationCfg, AssetBaseCfg
@@ -44,10 +46,23 @@ from isaaclab.sim import SimulationCfg
 from isaaclab.terrains import TerrainImporterCfg
 from isaaclab.utils import configclass
 from isaaclab.utils.noise import UniformNoiseCfg as Unoise
+from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg, NewtonCollisionPipelineCfg, NewtonShapeCfg
+from isaaclab_ov.physics import OvPhysxCfg
+from isaaclab_physx.physics import PhysxCfg
 
 from isaaclab_tasks.utils import PresetCfg
 
-from wlr01.assets.wlr01 import LEG_JOINTS, NOMINAL_BASE_HEIGHT, WHEEL_JOINTS, WHEEL_RADIUS, WLR01_CFG
+from wlr01.assets.wlr01 import WLR01_CFG
+from wlr01.interface import LEG_REF_SCALE, LOCOMOTION_LEG_SCALE, WHEEL_REF_SCALE, WHEEL_SCALE
+from wlr01.robot_constants import (
+    LEG_JOINTS,
+    LEG_TARGET_LIMITS,
+    NOMINAL_BASE_HEIGHT,
+    WHEEL_JOINTS,
+    WHEEL_RADIUS,
+    WHEEL_VELOCITY,
+)
+from wlr01.supervisor import SupervisorCfg
 
 from ... import mdp
 
@@ -73,6 +88,19 @@ LIMB_MASS_SCALE = (0.85, 1.15)  # thighs, shins, wheels: print density / infill,
 BASE_COM_RANGE = {"x": (-0.02, 0.02), "y": (-0.01, 0.01), "z": (-0.02, 0.02)}  # m
 
 ##
+# Shared policy interface (see wlr01/interface.py) and the supervisor's hand-over thresholds
+##
+
+LEG_TARGET_CLIP = {name: lim for name, lim in zip(LEG_JOINTS, LEG_TARGET_LIMITS, strict=True)}
+"""Absolute leg position-target clip (soft joint limits), the same on the robot."""
+WHEEL_TARGET_CLIP = {name: (-WHEEL_VELOCITY, WHEEL_VELOCITY) for name in WHEEL_JOINTS}
+ACTION_REF_SCALES = {"leg_pos": LEG_REF_SCALE, "wheel_vel": WHEEL_REF_SCALE}
+"""Units of the ``actions`` input, identical for both policies."""
+SUPERVISOR = SupervisorCfg()
+FALL_TILT = SUPERVISOR.fall_tilt  # rad, 50 deg: locomotion episodes end here, the supervisor hands over here
+MIN_BASE_HEIGHT = 0.07  # m: body on the ground (full crouch is still 0.10 m)
+
+##
 # Physics backend presets (select with ``physics=<name>`` on the command line; default = Newton MJWarp)
 ##
 
@@ -86,8 +114,10 @@ class Wlr01PhysicsCfg(PresetCfg):
     physx = PhysxAutoCfg(isaacsim_physx=isaacsim_physx, ovphysx=ovphysx)
     newton_mjwarp = NewtonCfg(
         solver_cfg=MJWarpSolverCfg(
-            njmax=120,  # 6 joints with limits + 2 wheel contacts (+ body contacts when it falls)
-            nconmax=40,
+            # per world. Standing needs ~2 contacts, but a robot lying on the ground (recovery, supervisor world)
+            # touches with several boxes at up to 4 points each; 4 pyramidal rows per contact + joint limits
+            njmax=300,
+            nconmax=64,
             cone="pyramidal",
             impratio=1.0,
             integrator="implicitfast",
@@ -161,13 +191,23 @@ class CommandsCfg:
 
 @configclass
 class ActionsCfg:
-    """Leg position targets around the nominal stance + wheel velocity targets."""
+    """Leg position targets around the nominal stance + wheel velocity targets, clipped like on the robot."""
 
     leg_pos = mdp.JointPositionActionCfg(
-        asset_name="robot", joint_names=LEG_JOINTS, scale=0.25, use_default_offset=True, preserve_order=True
+        asset_name="robot",
+        joint_names=LEG_JOINTS,
+        scale=LOCOMOTION_LEG_SCALE,
+        use_default_offset=True,
+        preserve_order=True,
+        clip=LEG_TARGET_CLIP,
     )
     wheel_vel = mdp.JointVelocityActionCfg(
-        asset_name="robot", joint_names=WHEEL_JOINTS, scale=15.0, use_default_offset=True, preserve_order=True
+        asset_name="robot",
+        joint_names=WHEEL_JOINTS,
+        scale=WHEEL_SCALE,
+        use_default_offset=True,
+        preserve_order=True,
+        clip=WHEEL_TARGET_CLIP,
     )
 
 
@@ -193,7 +233,8 @@ class ObservationsCfg:
         wheel_vel = ObsTerm(  # MT6701 encoder speed
             func=mdp.joint_vel_rel, params={"asset_cfg": WHEELS}, noise=Unoise(n_min=-0.5, n_max=0.5)
         )
-        actions = ObsTerm(func=mdp.last_action)
+        # last targets actually sent, in units shared with the recovery policy (= last_action for this task)
+        actions = ObsTerm(func=mdp.last_action_ref, params={"ref_scales": ACTION_REF_SCALES})
 
         def __post_init__(self):
             self.enable_corruption = True
@@ -216,7 +257,7 @@ class ObservationsCfg:
         leg_pos = ObsTerm(func=mdp.joint_pos_rel, params={"asset_cfg": LEGS})
         leg_vel = ObsTerm(func=mdp.joint_vel_rel, params={"asset_cfg": LEGS})
         wheel_vel = ObsTerm(func=mdp.joint_vel_rel, params={"asset_cfg": WHEELS})
-        actions = ObsTerm(func=mdp.last_action)
+        actions = ObsTerm(func=mdp.last_action_ref, params={"ref_scales": ACTION_REF_SCALES})
 
         def __post_init__(self):
             self.enable_corruption = False
@@ -313,7 +354,8 @@ class EventCfg:
         },
     )
 
-    # -- reset: start from varied, slightly tilted, moving states so the policy learns to catch itself
+    # -- reset: varied, tilted, moving starts so the policy learns to catch itself. These also cover the states the
+    #    recovery policy hands over in (tilt < 15 deg, legs within 0.3 rad of the stance, settling).
     reset_base = EventTerm(
         func=mdp.reset_root_state_uniform,
         mode="reset",
@@ -322,8 +364,8 @@ class EventCfg:
                 "x": (-0.5, 0.5),
                 "y": (-0.5, 0.5),
                 "z": (0.0, 0.01),
-                "roll": (-0.05, 0.05),
-                "pitch": (-0.2, 0.2),
+                "roll": (-0.1, 0.1),
+                "pitch": (-0.3, 0.3),
                 "yaw": (-math.pi, math.pi),
             },
             "velocity_range": {
@@ -339,18 +381,7 @@ class EventCfg:
     reset_joints = EventTerm(
         func=mdp.reset_joints_by_offset,
         mode="reset",
-        params={"asset_cfg": ALL_JOINTS, "position_range": (-0.1, 0.1), "velocity_range": (0.0, 0.0)},
-    )
-    reset_fallen = EventTerm(  # must stay after reset_base / reset_joints: it overwrites them for the fallen share
-        func=mdp.reset_fallen,
-        mode="reset",
-        params={
-            "probability": 0.25,  # a quarter of the episodes start lying down
-            "leg_cfg": LEGS,
-            "tilt_range": (1.2, 1.75),  # rad: face-down / face-up
-            "side_share": 0.2,  # of those, on its left / right side
-            "drop_height": 0.25,
-        },
+        params={"asset_cfg": ALL_JOINTS, "position_range": (-0.15, 0.15), "velocity_range": (0.0, 0.0)},
     )
 
     # -- interval: shoves (someone bumping the robot)
@@ -372,7 +403,7 @@ class EventCfg:
 
 @configclass
 class RewardsCfg:
-    """Get up, hold the exact height with a level, steady phone, track the command, move smoothly.
+    """Hold the exact height with a level, steady phone, track the command, move smoothly, never fall.
 
     Terms marked (upright) are multiplied by the upright gate (tilt < ~34 deg) in ``mdp/rewards.py``.
     """
@@ -385,18 +416,18 @@ class RewardsCfg:
         func=mdp.track_ang_vel_z_upright_exp, weight=1.0, params={"command_name": "base_velocity", "std": 0.5}
     )
 
-    # -- getting up (always active: these pull a fallen robot back onto its wheels)
-    upright = RewTerm(func=mdp.upright, weight=1.0)
-    fallen = RewTerm(func=mdp.is_fallen, weight=-2.0)
+    # -- falling: the episode ends (losing all future reward) plus a one-off penalty, independent of dt
+    termination_penalty = RewTerm(func=mdp.terminated_penalty, weight=-10.0)
+    survival = RewTerm(func=mdp.survival_success_rate, weight=1.0)  # 0 reward; logs Metrics/success_rate
 
-    # -- exact height: a sharp peak at 0.157 m (2 cm off -> 37 %) plus a wide L2 slope that also guides recovery
+    # -- exact height: a sharp peak at 0.157 m (2 cm off -> 37 %) plus a wide L2 slope
     base_height_exp = RewTerm(
         func=mdp.base_height_exp, weight=2.0, params={"target_height": NOMINAL_BASE_HEIGHT, "std": 0.02}
     )
     base_height_l2 = RewTerm(func=mdp.base_height_l2, weight=-50.0, params={"target_height": NOMINAL_BASE_HEIGHT})
 
     # -- level, steady phone. The legs can shift the wheels under the body, so the body does not need to pitch to
-    #    accelerate; flat_orientation is always on (it also pulls a fallen robot upright)
+    #    accelerate.
     flat_orientation_l2 = RewTerm(func=mdp.flat_orientation_l2, weight=-8.0)
     base_ang_vel_xy = RewTerm(func=mdp.base_ang_vel_xy_l2, weight=-0.3)  # (upright) no nodding / rocking
     base_lin_vel_z = RewTerm(func=mdp.base_lin_vel_z_l2, weight=-2.0)  # (upright) no bobbing
@@ -428,9 +459,12 @@ class RewardsCfg:
 
 @configclass
 class TerminationsCfg:
-    """Only the timeout. Falling does NOT end the episode: the robot has to get back up and carry on."""
+    """Timeout, falling over (the supervisor's hand-over angle), body on the ground, or a diverged simulation."""
 
     time_out = DoneTerm(func=mdp.time_out, time_out=True)
+    fell_over = DoneTerm(func=mdp.bad_orientation, params={"limit_angle": FALL_TILT})
+    base_too_low = DoneTerm(func=mdp.root_height_below_minimum, params={"minimum_height": MIN_BASE_HEIGHT})
+    invalid_state = DoneTerm(func=mdp.invalid_state)
 
 
 ##
@@ -440,7 +474,7 @@ class TerminationsCfg:
 
 @configclass
 class LocomotionEnvCfg(ManagerBasedRLEnvCfg):
-    """WLR-01: balance, drive forward/backward, turn left/right."""
+    """WLR-01 locomotion: balance, drive forward/backward, turn left/right. Falls end the episode."""
 
     sim: SimulationCfg = SimulationCfg(physics=Wlr01PhysicsCfg())
     scene: LocomotionSceneCfg = LocomotionSceneCfg(num_envs=4096, env_spacing=1.0)
@@ -468,4 +502,3 @@ class LocomotionEnvCfg(ManagerBasedRLEnvCfg):
         super().play_mode()
         self.events.push_robot = None
         self.commands.base_velocity.resampling_time_range = (4.0, 4.0)
-        self.episode_length_s = 10.0  # more resets -> more fallen starts to watch

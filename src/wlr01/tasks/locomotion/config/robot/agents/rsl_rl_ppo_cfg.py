@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""RSL-RL PPO settings for the WLR-01 balance-and-drive task."""
+"""RSL-RL PPO settings for the WLR-01 locomotion task (``Wlr01-Locomotion-Robot``)."""
 
 from isaaclab.utils import configclass
 
@@ -16,7 +16,8 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     num_steps_per_env = 24
     max_iterations = 5000  # heavy domain randomization: balancing by ~300, robust tracking by ~3000-5000
     save_interval = 200
-    experiment_name = "wlr01_balance_drive"
+    # logs/rsl_rl/wlr01_locomotion/<run>/ ; runs from before the split are in logs/rsl_rl/wlr01_balance_drive/
+    experiment_name = "wlr01_locomotion"
     # actor: real-robot signals only; critic: + true base velocity and height (asymmetric actor-critic)
     obs_groups = {"actor": ["policy"], "critic": ["critic"]}
     # actor input = 10-step history of 25 signals = 250 values

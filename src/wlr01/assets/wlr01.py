@@ -25,38 +25,32 @@ from __future__ import annotations
 
 import os
 
-from isaaclab_newton.sim.schemas import NewtonArticulationCfg
-from isaaclab_physx.sim.schemas import PhysxArticulationCfg
-
 import isaaclab.sim as sim_utils
 from isaaclab.actuators import DCMotorCfg, DelayedPDActuatorCfg
 from isaaclab.assets import ArticulationCfg
+from isaaclab_newton.sim.schemas import NewtonArticulationCfg
+from isaaclab_physx.sim.schemas import PhysxArticulationCfg
+
+# Robot constants live in wlr01.robot_constants (pure Python, shared with the supervisor and the phone app).
+# They are re-exported here so ``from wlr01.assets.wlr01 import ...`` keeps working.
+from wlr01.robot_constants import (  # noqa: F401
+    HALF_TRACK,
+    LEG_JOINTS,
+    NOMINAL_BASE_HEIGHT,
+    NOMINAL_HIP,
+    NOMINAL_KNEE,
+    SERVO_EFFORT,
+    SERVO_VELOCITY,
+    SOFT_JOINT_POS_LIMIT_FACTOR,
+    WHEEL_EFFORT,
+    WHEEL_JOINTS,
+    WHEEL_RADIUS,
+    WHEEL_VELOCITY,
+)
 
 from . import WLR01_ASSETS_DIR
 
-##
-# Robot constants (keep in sync with wlr01_description / make_urdf_v5.py)
-##
-
 WLR01_URDF_PATH = WLR01_ASSETS_DIR / "robots" / "wlr01" / "urdf" / "wlr01_isaac.urdf"
-
-LEG_JOINTS = ["left_hip_joint", "left_knee_joint", "right_hip_joint", "right_knee_joint"]
-"""Leg joints in policy / servo-ID order (IDs 1-4)."""
-WHEEL_JOINTS = ["left_wheel_joint", "right_wheel_joint"]
-"""Wheel joints in policy order."""
-
-NOMINAL_HIP = 0.8278  # rad, 47.43 deg: wheel under the hip, hip-to-axle 115 mm
-NOMINAL_KNEE = 1.6556  # rad, 94.86 deg
-NOMINAL_BASE_HEIGHT = 0.157  # m, base_link above the ground in the nominal stance
-WHEEL_RADIUS = 0.042  # m
-HALF_TRACK = 0.0885  # m, wheel centre to the robot centre line
-
-# ST3215 at 12 V: 2.94 Nm stall, 45 rpm no load. The servo's own ~2 A protection may cap the torque lower [I].
-SERVO_EFFORT = 2.94  # N m
-SERVO_VELOCITY = 4.71  # rad/s
-# GM5208 + SimpleFOC Mini at 12 V [I]: KV and phase resistance are unpublished; measure with find_kv_rating.
-WHEEL_EFFORT = 0.15  # N m
-WHEEL_VELOCITY = 30.0  # rad/s (no-load speed used by the DC-motor torque-speed curve)
 
 
 def _spawn_cfg() -> sim_utils.SpawnerCfg:
@@ -105,7 +99,7 @@ WLR01_CFG = ArticulationCfg(
         },
         joint_vel={".*": 0.0},
     ),
-    soft_joint_pos_limit_factor=0.95,
+    soft_joint_pos_limit_factor=SOFT_JOINT_POS_LIMIT_FACTOR,
     actuators={
         # ST3215 bus servos: position-controlled by their own PID. Modelled as a delayed PD with torque clipping.
         # delay 1-4 physics steps (2-8 ms) covers the 500 Hz bus cycle + phone->ESP32 UDP jitter.

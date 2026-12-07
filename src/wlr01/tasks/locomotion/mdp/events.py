@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Custom event terms for the WLR-01 task."""
+"""Custom event terms for the WLR-01 tasks."""
 
 from __future__ import annotations
 
@@ -15,59 +15,130 @@ import torch
 import isaaclab.utils.math as math_utils
 from isaaclab.managers import SceneEntityCfg
 
+from wlr01.robot_constants import HALF_TRACK, SHIN_LENGTH, THIGH_LENGTH, WHEEL_RADIUS
+
 if TYPE_CHECKING:
     from isaaclab.assets import Articulation
     from isaaclab.envs import ManagerBasedEnv
 
+RECOVERY_START_MODES = ("lying", "side", "tipping", "standing")
+"""Start states of :func:`reset_recovery_start`."""
 
-def reset_fallen(
+
+def _axle_offsets_b(q_legs: torch.Tensor) -> torch.Tensor:
+    """Axle positions in base_link, shape (n, 2, 3), from leg angles (n, 4) in LEG_JOINTS order."""
+    out = []
+    for side, (ih, ik) in ((1.0, (0, 1)), (-1.0, (2, 3))):
+        qh, qk = q_legs[:, ih], q_legs[:, ik]
+        shin = qh - qk  # knee axis is -Y: the shin's absolute angle about +Y is hip - knee
+        x = -THIGH_LENGTH * torch.sin(qh) - SHIN_LENGTH * torch.sin(shin)
+        z = -THIGH_LENGTH * torch.cos(qh) - SHIN_LENGTH * torch.cos(shin)
+        out.append(torch.stack([x, torch.full_like(x, side * HALF_TRACK), z], dim=-1))
+    return torch.stack(out, dim=1)
+
+
+def reset_recovery_start(
     env: ManagerBasedEnv,
     env_ids: torch.Tensor | slice,
-    probability: float,
     leg_cfg: SceneEntityCfg,
-    tilt_range: tuple[float, float] = (1.2, 1.75),
-    side_share: float = 0.2,
+    mode_weights: dict[str, float],
+    probability: float = 1.0,
+    lying_tilt: tuple[float, float] = (1.2, 1.75),
+    tipping_tilt: tuple[float, float] = (0.5, 1.1),
+    tipping_rate: tuple[float, float] = (0.3, 2.5),
+    standing_tilt: float = 0.25,
+    stance_leg_share: float = 0.4,
+    leg_noise: float = 0.15,
     drop_height: float = 0.25,
+    xy_range: float = 0.5,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
 ) -> None:
-    """Start a share of the resetting robots lying on the ground, so the policy practises getting up.
+    """Put the resetting robots into the states the recovery policy must handle. Run after the normal reset terms.
 
-    Run it after the normal reset terms: it overwrites their state for the chosen robots only.
+    Every chosen robot (a ``probability`` share of ``env_ids``) gets one start mode, drawn with ``mode_weights``:
 
-    * ``probability``: share of resets that start fallen.
-    * Fallen robots are tipped by ``tilt_range`` [rad] forward or backward (phone face-down or face-up), or, for
-      ``side_share`` of them, onto the left or right side. Random yaw and xy offset.
-    * They are dropped from ``drop_height`` [m] (base_link height) with random leg joints inside the soft limits,
-      so they land in a varied, physically settled pose within the first few steps.
+    * ``lying``: tipped forward or backward by ``lying_tilt`` [rad] (phone face-down / face-up), dropped from
+      ``drop_height`` so it settles into a physical resting pose in the first few steps.
+    * ``side``: the same, onto the left or right side (may be impossible to recover: there is no hip-roll joint).
+    * ``tipping``: mid-fall, as the supervisor hands over from locomotion: wheels on the ground, body tilted by
+      ``tipping_tilt`` forward or backward and rotating further at ``tipping_rate`` [rad/s].
+    * ``standing``: nearly upright on its wheels (tilt < ``standing_tilt``): the robot must just settle and hold.
+      Covers a hand-over of a robot that turns out not to have fallen.
+
+    Legs: lying/side robots get the stance (+- ``leg_noise``) with probability ``stance_leg_share`` (it fell while
+    balancing) and a uniformly random pose inside the soft limits otherwise; tipping/standing robots get the stance
+    +- ``leg_noise``. Wheels on the ground are placed exactly from the leg kinematics, so nothing starts inside the
+    floor. ``drop_height`` 0.25 m clears the robot's largest reach from base_link (~0.24 m) in any orientation.
     """
     asset: Articulation = env.scene[asset_cfg.name]
+    dev = asset.device
     if isinstance(env_ids, slice):
-        env_ids = torch.arange(env.scene.num_envs, device=asset.device)
-    ids = env_ids[torch.rand(len(env_ids), device=asset.device) < probability]
-    n = len(ids)
+        env_ids = torch.arange(env.scene.num_envs, device=dev)
+    if probability < 1.0:
+        env_ids = env_ids[torch.rand(len(env_ids), device=dev) < probability]
+    n = len(env_ids)
     if n == 0:
         return
-    dev = asset.device
 
-    # orientation: big tilt about pitch (front/back) or roll (side), small tilt about the other axis
-    tilt = math_utils.sample_uniform(tilt_range[0], tilt_range[1], (n,), dev)
-    tilt = tilt * torch.where(torch.rand(n, device=dev) < 0.5, -1.0, 1.0)
-    side = torch.rand(n, device=dev) < side_share
-    small = math_utils.sample_uniform(-0.3, 0.3, (n,), dev)
-    roll = torch.where(side, tilt, small)
-    pitch = torch.where(side, small, tilt)
-    yaw = math_utils.sample_uniform(-math.pi, math.pi, (n,), dev)
-    default_pose = asset.data.default_root_pose.torch[ids]
-    quat = math_utils.quat_mul(default_pose[:, 3:7], math_utils.quat_from_euler_xyz(roll, pitch, yaw))
+    unknown = set(mode_weights) - set(RECOVERY_START_MODES)
+    if unknown:
+        raise ValueError(f"reset_recovery_start: unknown modes {sorted(unknown)}; use {RECOVERY_START_MODES}")
+    weights = torch.tensor([float(mode_weights.get(m, 0.0)) for m in RECOVERY_START_MODES], device=dev)
+    if (weights < 0).any() or weights.sum() <= 0:
+        raise ValueError("reset_recovery_start: mode_weights must be >= 0 and not all zero")
+    mode = torch.multinomial(weights / weights.sum(), n, replacement=True)
+    lying, side, tipping, standing = (mode == i for i in range(len(RECOVERY_START_MODES)))
+    on_ground = tipping | standing
 
-    pos = env.scene.env_origins[ids].clone()
-    pos[:, 0:2] += math_utils.sample_uniform(-0.5, 0.5, (n, 2), dev)
-    pos[:, 2] += drop_height
-    asset.write_root_pose_to_sim_index(root_pose=torch.cat([pos, quat], dim=-1), env_ids=ids)
-    asset.write_root_velocity_to_sim_index(root_velocity=torch.zeros(n, 6, device=dev), env_ids=ids)
+    def u(lo: float, hi: float) -> torch.Tensor:
+        return math_utils.sample_uniform(lo, hi, (n,), dev)
 
-    # legs anywhere inside their (soft) limits, at rest
-    limits = asset.data.soft_joint_pos_limits.torch[ids][:, leg_cfg.joint_ids]
-    q = limits[..., 0] + torch.rand(limits.shape[:-1], device=dev) * (limits[..., 1] - limits[..., 0])
-    asset.write_joint_position_to_sim_index(position=q, joint_ids=leg_cfg.joint_ids, env_ids=ids)
-    asset.write_joint_velocity_to_sim_index(velocity=torch.zeros_like(q), joint_ids=leg_cfg.joint_ids, env_ids=ids)
+    sign = torch.where(torch.rand(n, device=dev) < 0.5, -1.0, 1.0)
+
+    # -- orientation: one big tilt axis per mode, small tilt about the other
+    big = torch.zeros(n, device=dev)
+    big = torch.where(lying | side, u(*lying_tilt), big)
+    big = torch.where(tipping, u(*tipping_tilt), big)
+    big = torch.where(standing, u(-standing_tilt, standing_tilt), big) * sign
+    small = torch.where(on_ground, u(-0.1, 0.1), u(-0.3, 0.3))
+    roll = torch.where(side, big, small)
+    pitch = torch.where(side, small, big)
+    yaw = u(-math.pi, math.pi)
+    quat = math_utils.quat_mul(
+        asset.data.default_root_pose.torch[env_ids, 3:7], math_utils.quat_from_euler_xyz(roll, pitch, yaw)
+    )
+
+    # -- legs
+    leg_ids = leg_cfg.joint_ids
+    limits = asset.data.soft_joint_pos_limits.torch[env_ids][:, leg_ids]
+    q_nom = asset.data.default_joint_pos.torch[env_ids][:, leg_ids]
+    q_stance = q_nom + math_utils.sample_uniform(-leg_noise, leg_noise, q_nom.shape, dev)
+    q_random = limits[..., 0] + torch.rand(q_nom.shape, device=dev) * (limits[..., 1] - limits[..., 0])
+    use_stance = on_ground | (torch.rand(n, device=dev) < stance_leg_share)
+    q = torch.where(use_stance.unsqueeze(-1), q_stance, q_random)
+    q = torch.clamp(q, limits[..., 0], limits[..., 1])
+
+    # -- position: dropped when lying, exactly on the wheels when tipping / standing
+    pos = env.scene.env_origins[env_ids].clone()
+    pos[:, 0:2] += math_utils.sample_uniform(-xy_range, xy_range, (n, 2), dev)
+    axle_w = math_utils.quat_apply(quat.unsqueeze(1).expand(-1, 2, -1), _axle_offsets_b(q))  # (n, 2, 3)
+    wheel_z = WHEEL_RADIUS - axle_w[..., 2].min(dim=1).values  # base height that puts the lower tyre on z = 0
+    pos[:, 2] += torch.where(on_ground, wheel_z + 0.003, torch.full_like(wheel_z, drop_height))
+
+    # -- velocity: tipping robots already rotate about the wheel axle, further into the fall
+    vel = torch.zeros(n, 6, device=dev)
+    rate = u(*tipping_rate) * sign * tipping.float()
+    omega_w = math_utils.quat_apply(quat, torch.stack([torch.zeros_like(rate), rate, torch.zeros_like(rate)], -1))
+    axle_mid_w = axle_w.mean(dim=1)
+    vel[:, 3:6] = omega_w
+    vel[:, 0:3] = torch.linalg.cross(omega_w, -axle_mid_w)  # v = w x (base - axle): wheels stay put
+    standing_f = standing.float().unsqueeze(-1)
+    vel[:, 0:3] += standing_f * math_utils.quat_apply(
+        quat, torch.stack([u(-0.2, 0.2), torch.zeros(n, device=dev), torch.zeros(n, device=dev)], -1)
+    )
+    vel[:, 3:6] += standing_f * torch.stack([u(-0.2, 0.2), u(-0.5, 0.5), u(-0.3, 0.3)], -1)
+
+    asset.write_root_pose_to_sim_index(root_pose=torch.cat([pos, quat], dim=-1), env_ids=env_ids)
+    asset.write_root_velocity_to_sim_index(root_velocity=vel, env_ids=env_ids)
+    asset.write_joint_position_to_sim_index(position=q, joint_ids=leg_ids, env_ids=env_ids)
+    asset.write_joint_velocity_to_sim_index(velocity=torch.zeros_like(q), joint_ids=leg_ids, env_ids=env_ids)

@@ -18,6 +18,15 @@ def test_task_registrations():
             "env_cfg_entry_point": "wlr01.tasks.locomotion.config.robot.env_cfg:LocomotionEnvCfg",
             "default_agent": "rsl_rl",
         },
+        "Wlr01-Recovery-Robot": {
+            "entry_point": "isaaclab.envs:ManagerBasedRLEnv",
+            "env_cfg_entry_point": "wlr01.tasks.locomotion.config.recovery.env_cfg:RecoveryEnvCfg",
+            "default_agent": "rsl_rl",
+        },
+        "Wlr01-Supervisor-Play": {
+            "entry_point": "isaaclab.envs:ManagerBasedRLEnv",
+            "env_cfg_entry_point": "wlr01.tasks.locomotion.config.supervisor.env_cfg:SupervisorPlayEnvCfg",
+        },
     }
 
     for task_id, expected_values in expected.items():
